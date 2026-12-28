@@ -1,0 +1,372 @@
+fn nanoseconds(at: u32, seconds: List[f32]) -> Result[List[u64], Error] {
+    let mut out: List[u64] = list.with_capacity(list.len(seconds))
+    for s in seconds {
+        let scaled = float.round_even(float.widen(s) * 1000000000.0f64)
+        let Ok(t) = float.to_int::[f64, u64](scaled) else {
+            return Error(Invalid(Animations, at, BadValue))
+        }
+        if list.len(out) > 0 && out[list.len(out) - 1] >= t {
+            return Error(Invalid(Animations, at, BadValue))
+        }
+        list.push(mut out, t)
+    }
+    Ok(take out)
+}
+
+fn read_animations(
+    root: Root,
+    buffers: List[Bytes],
+    meshes: List[Mesh],
+    nodes: List[Node],
+    mut budget: Budget,
+) -> Result[List[Animation], Error] {
+    let mut out: List[Animation] = list.with_capacity(list.len(root.animations))
+    let mut at = 0u32
+    for a in root.animations {
+        let mut seen: Map[(u32, Path), ()] = map.new()
+        let mut channels: List[Channel] = list.with_capacity(list.len(a.channels))
+        for c in a.channels {
+            let s = view a.samplers[index(Animations, at, c.sampler, list.len(a.samplers))?]
+            let _ = index(Animations, at, s.input, list.len(root.accessors))?
+            let _ = index(Animations, at, s.output, list.len(root.accessors))?
+            let Some(node) = c.target.node else {
+                continue
+            }
+            let n = index(Animations, at, node, list.len(nodes))?
+            let (path, shape_, width) = match c.target.path {
+                "translation" => (Translation, "VEC3", 3u64),
+                "rotation" => (Rotation, "VEC4", 4u64),
+                "scale" => (Scale, "VEC3", 3u64),
+                "weights" => {
+                    let Some(m) = nodes[n].mesh else {
+                        return Error(Invalid(Animations, at, BadReference))
+                    }
+                    (Weights, "SCALAR", list.len(meshes[int.widen(m)].weights))
+                },
+                _ => return Error(Invalid(Animations, at, BadType)),
+            }
+            if option.is_some(root.nodes[n].matrix) && path != Weights {
+                return Error(Invalid(Animations, at, BadTransform))
+            }
+            if option.is_some(map.get(seen, (node, path))) {
+                return Error(Invalid(Animations, at, Duplicate))
+            }
+            map.insert(mut seen, (node, path), ())
+            let interpolation = match s.interpolation {
+                "STEP" => Step,
+                "LINEAR" => Linear,
+                "CUBICSPLINE" => CubicSpline,
+                _ => return Error(Invalid(Animations, at, BadType)),
+            }
+            let input = floats(root, buffers, s.input, "SCALAR", [], mut budget)?
+            let times = nanoseconds(at, input.values)?
+            let small: List[Component] = if path == Rotation || path == Weights {
+                [I8, U8, I16, U16]
+            } else {
+                []
+            }
+            let Table(
+                values: take values,
+                ..,
+            ) = floats(root, buffers, s.output, shape_, small, mut budget)?
+            let frames = if interpolation == CubicSpline {
+                3u64
+            } else {
+                1
+            }
+            if width == 0
+                || list.len(values) != list.len(times) * frames * width
+                || (interpolation == CubicSpline && list.len(times) < 2) {
+                return Error(Invalid(Animations, at, BadCount))
+            }
+            list.push(
+                mut channels,
+                Channel(
+                    node: node,
+                    path: path,
+                    interpolation: interpolation,
+                    times_ns: take times,
+                    values: take values,
+                ),
+            )
+        }
+        list.push(mut out, Animation(name: clone(a.name), channels: take channels))
+        at += 1
+    }
+    Ok(take out)
+}
+
+/// A joint hierarchy taken from a document. `nodes[j]` is the node of joint `j`, and parents come
+/// first. `palette` is in the skin's joint order, which vertex joint indices use, so pass the model
+/// matrices of a pose and `palette` to `math3d.skeleton.skin_matrices`.
+pub type Rig {
+    skeleton: math3d.skeleton.Skeleton,
+    rest: math3d.skeleton.Pose,
+    nodes: List[u32],
+    palette: math3d.skeleton.SkinPalette,
+}
+
+fn build_rig(document: Document, wanted: List[bool], skin: Option[u32]) -> Rig {
+    let count = list.len(document.nodes)
+    let mut first: List[Option[u32]] = list.with_capacity(count)
+    let mut next: List[Option[u32]] = list.with_capacity(count)
+    list.fill(mut first, count, None)
+    list.fill(mut next, count, None)
+    let mut stack: List[u32] = list.new()
+    let mut i = count
+    while i > 0 {
+        i -= 1
+        if !wanted[i] {
+            continue
+        }
+        let at: u32 = int.narrow(i)
+        match document.nodes[i].parent {
+            None => list.push(mut stack, at),
+            Some(p) => {
+                next[i] = first[int.widen(p)]
+                first[int.widen(p)] = Some(at)
+            },
+        }
+    }
+    let mut joint_of: List[u32] = list.with_capacity(count)
+    list.fill(mut joint_of, count, math3d.skeleton.NO_PARENT)
+    let mut nodes: List[u32] = list.new()
+    let mut parents: List[u32] = list.new()
+    while let Some(at) = list.pop(mut stack) {
+        let n: u64 = int.widen(at)
+        joint_of[n] = int.narrow(list.len(nodes))
+        list.push(mut nodes, at)
+        list.push(
+            mut parents,
+            match document.nodes[n].parent {
+                None => math3d.skeleton.NO_PARENT,
+                Some(p) => joint_of[int.widen(p)],
+            },
+        )
+        if let Some(sibling) = next[n] {
+            list.push(mut stack, sibling)
+        }
+        if let Some(child) = first[n] {
+            list.push(mut stack, child)
+        }
+    }
+    let skeleton = result.unwrap(math3d.skeleton.build(parents))
+    let mut rest = math3d.skeleton.pose(skeleton)
+    for j in 0u64 .. list.len(nodes) {
+        let t = document.nodes[int.widen(nodes[j])].transform
+        result.unwrap(math3d.skeleton.set_joint(mut rest, j, t.translation, t.rotation, t.scale))
+    }
+    let mut palette: List[u32] = list.new()
+    let mut inverse_bind: List[math3d.Mat4] = list.new()
+    if let Some(s) = skin {
+        let k = view document.skins[int.widen(s)]
+        for n in k.joints {
+            list.push(mut palette, joint_of[int.widen(n)])
+        }
+        inverse_bind = clone(k.inverse_bind)
+    }
+    let packed = result
+        .unwrap(math3d.skeleton.skin_palette(skeleton, take palette, take inverse_bind))
+    Rig(skeleton: take skeleton, rest: take rest, nodes: take nodes, palette: take packed)
+}
+
+/// The joints of one skin with every node above them, so model matrices are in scene space.
+pub fn skin_rig(document: Document, skin: u32) -> Rig {
+    let source = view document.skins[int.widen(skin)]
+    let mut wanted: List[bool] = list.with_capacity(list.len(document.nodes))
+    list.fill(mut wanted, list.len(document.nodes), false)
+    for j in source.joints {
+        let mut at: Option[u32] = Some(j)
+        while let Some(n) = at {
+            let i: u64 = int.widen(n)
+            if wanted[i] {
+                break
+            }
+            wanted[i] = true
+            at = document.nodes[i].parent
+        }
+    }
+    build_rig(document, wanted, Some(skin))
+}
+
+/// Every node of the document, for animations that move nodes outside a skin. The palette is empty.
+pub fn node_rig(document: Document) -> Rig {
+    let mut wanted: List[bool] = list.with_capacity(list.len(document.nodes))
+    list.fill(mut wanted, list.len(document.nodes), true)
+    build_rig(document, wanted, None)
+}
+
+// The key at or before `t`, which is no earlier than the first key.
+fn key_before(times: List[u64], t: u64) -> u64 {
+    match list.binary_search(times, t) {
+        Ok(i) => i,
+        Error(i) => i - 1,
+    }
+}
+
+fn lerp(a: f32, b: f32, u: f32) -> f32 noalloc {
+    a + (b - a) * u
+}
+
+fn sample_channel(c: Channel, width: u64, t: u64) -> Inline[f32, 4] {
+    let mut out: Inline[f32, 4] = [0.0f32; 4]
+    let last = list.len(c.times_ns) - 1
+    let cubic = c.interpolation == CubicSpline
+    let frame = if cubic {
+        width * 3
+    } else {
+        width
+    }
+    let middle = if cubic {
+        width
+    } else {
+        0
+    }
+    let i = if t <= c.times_ns[0] {
+        0u64
+    } else {
+        key_before(c.times_ns, t)
+    }
+    for k in 0u64 .. width {
+        out[k] = c.values[i * frame + middle + k]
+    }
+    if i == last || t <= c.times_ns[i] || c.interpolation == Step {
+        return out
+    }
+    let span: f64 = float.from_int(c.times_ns[i + 1] - c.times_ns[i])
+    let elapsed: f64 = float.from_int(t - c.times_ns[i])
+    let u: f32 = float.narrow(elapsed / span)
+    let after = (i + 1) * frame
+    if cubic {
+        let seconds: f32 = float.narrow(span / 1000000000.0f64)
+        let u2 = u * u
+        let u3 = u2 * u
+        for k in 0u64 .. width {
+            let p0 = out[k]
+            let m0 = c.values[i * frame + 2 * width + k] * seconds
+            let m1 = c.values[after + k] * seconds
+            let p1 = c.values[after + width + k]
+            out[
+                k
+            ] = (2.0f32 * u3 - 3.0f32 * u2 + 1.0f32) * p0
+                + (u3 - 2.0f32 * u2 + u) * m0
+                + (3.0f32 * u2 - 2.0f32 * u3) * p1
+                + (u3 - u2) * m1
+        }
+    } else if c.path == Rotation {
+        let a = math3d.quat.normalize(math3d.quat.new(out[0], out[1], out[2], out[3]))
+        let v = view c.values
+        let b = math3d
+            .quat
+            .normalize(math3d.quat.new(v[after], v[after + 1], v[after + 2], v[after + 3]))
+        let q = math3d.quat.slerp(a, b, u)
+        out = [q.x, q.y, q.z, q.w]
+    } else {
+        for k in 0u64 .. width {
+            out[k] = lerp(out[k], c.values[after + k], u)
+        }
+    }
+    out
+}
+
+pub type ClipError = NoMotion | SplineSegments | Refused(anim.Error)
+
+/// Merge an animation's node channels into one track for each joint of `rig`. Channels for other
+/// nodes and morph weights are left out; morph weights stay in the document's channels.
+///
+/// glTF samples translation, rotation and scale at their own times, while a track keys the whole
+/// transform, so a joint gets a key at every time any of its channels has one. A step beside a
+/// smooth channel becomes a move over its last nanosecond. A cubic spline becomes
+/// `spline_segments` straight pieces for each pair of keys. Zero refuses cubic splines with
+/// `SplineSegments`. The clip lasts as long as the animation's latest key. An animation that moves
+/// no joint of the rig is `NoMotion`.
+pub fn clip(
+    document: Document,
+    animation: u32,
+    rig: Rig,
+    spline_segments: u32,
+) -> Result[anim.Clip, ClipError] {
+    let source = view document.animations[int.widen(animation)]
+    let mut duration = 0u64
+    let mut by_node: Map[u32, List[u64]] = map.new()
+    for i in 0u64 .. list.len(source.channels) {
+        let c = view source.channels[i]
+        duration = order.max(duration, c.times_ns[list.len(c.times_ns) - 1])
+        if c.path == Weights {
+            continue
+        }
+        let mut channels = option.unwrap_or(map.remove(mut by_node, c.node), list.new())
+        list.push(mut channels, i)
+        map.insert(mut by_node, c.node, take channels)
+    }
+    let mut tracks: List[anim.Track] = list.new()
+    for j in 0u64 .. list.len(rig.nodes) {
+        let Some(channels) = map.get(by_node, rig.nodes[j]) else {
+            continue
+        }
+        let mut stepped = true
+        for i in channels {
+            let kind = source.channels[i].interpolation
+            stepped = stepped && kind == Step
+            if kind == CubicSpline && spline_segments == 0 {
+                return Error(SplineSegments)
+            }
+        }
+        let mut times: List[u64] = list.new()
+        for i in channels {
+            let c = view source.channels[i]
+            for k in 0u64 .. list.len(c.times_ns) {
+                let t = c.times_ns[k]
+                if k > 0 && c.interpolation == Step && !stepped {
+                    list.push(mut times, t - 1)
+                }
+                if k > 0 && c.interpolation == CubicSpline {
+                    let from = c.times_ns[k - 1]
+                    let pieces: u64 = int.widen(spline_segments)
+                    for p in 1u64 .. pieces {
+                        // Divided first so that a long span cannot overflow.
+                        let span = t - from
+                        list.push(mut times, from + span / pieces * p + span % pieces * p / pieces)
+                    }
+                }
+                list.push(mut times, t)
+            }
+        }
+        list.sort_ordered(mut times)
+        list.dedup(mut times)
+        let rest = document.nodes[int.widen(rig.nodes[j])].transform
+        let mut keys: List[anim.Key] = list.with_capacity(list.len(times))
+        for t in times {
+            let mut value = rest
+            for i in channels {
+                let c = view source.channels[i]
+                match c.path {
+                    Translation => {
+                        let v = sample_channel(c, 3, t)
+                        value.translation = math3d.vec3.new(v[0], v[1], v[2])
+                    },
+                    Rotation => {
+                        let v = sample_channel(c, 4, t)
+                        value.rotation = math3d.quat.new(v[0], v[1], v[2], v[3])
+                    },
+                    Scale => {
+                        let v = sample_channel(c, 3, t)
+                        value.scale = math3d.vec3.new(v[0], v[1], v[2])
+                    },
+                    Weights => {},
+                }
+            }
+            list.push(mut keys, anim.Key(time_ns: t, value: value))
+        }
+        let interpolation = if stepped {
+            anim.Step
+        } else {
+            anim.Linear
+        }
+        list.push(mut tracks, anim.track(j, take keys, interpolation) ?=> Refused)
+    }
+    if list.is_empty(tracks) {
+        return Error(NoMotion)
+    }
+    Ok(anim.clip(list.len(rig.nodes), duration, take tracks) ?=> Refused)
+}

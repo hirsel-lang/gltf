@@ -1,0 +1,565 @@
+//! Bounded glTF 2.0 and GLB decoding into plain data. It needs no authority: the caller supplies
+//! the bytes of external buffers and images, and image bytes are returned undecoded.
+
+/// Bounds on one decode. `json_memory` limits what the parsed JSON can hold. `decoded_bytes` limits
+/// the total of decoded data URIs, copied buffers and images, and four bytes for each accessor
+/// component read, so a small file cannot ask for a large result.
+pub type Limits {
+    input_bytes: u64,
+    json_memory: u64,
+    decoded_bytes: u64,
+}
+
+pub type Limit: key + codec = InputBytes | JsonMemory | DecodedBytes
+
+pub type ContainerIssue: key + codec =
+    TruncatedHeader
+    | WrongLength
+    | MissingJson
+    | BadChunk
+    | InvalidUtf8
+
+/// The top-level JSON array that holds a malformed object.
+pub type Section: key + codec =
+    Accessors
+    | Animations
+    | Buffers
+    | BufferViews
+    | Images
+    | Materials
+    | Meshes
+    | Nodes
+    | Scenes
+    | Skins
+    | Textures
+
+pub type Issue: key + codec =
+    BadReference
+    | BadRange
+    | BadAlignment
+    | BadCount
+    | BadType
+    | BadValue
+    | BadIndex
+    | BadHierarchy
+    | BadTransform
+    | BadUri
+    | BadFormat
+    | Duplicate
+
+/// `Invalid` names the JSON array, the index in it and what is wrong there.
+pub type Error =
+    TooLarge(Limit)
+    | BadContainer(ContainerIssue)
+    | BadJson(std.json.TypedError)
+    | UnsupportedVersion(String)
+    | UnsupportedExtension(String)
+    | MissingResource(String)
+    | Invalid(Section, u32, Issue)
+
+/// The bytes of an external buffer or image. `uri` is spelled as in the file.
+pub type Resource {
+    uri: String,
+    data: Bytes,
+}
+
+pub type Topology: key + codec =
+    Points
+    | Lines
+    | LineLoop
+    | LineStrip
+    | Triangles
+    | TriangleStrip
+    | TriangleFan
+
+/// Up to four joints that move each vertex. `joints` index the skin's joint list.
+pub type Influences: codec {
+    joints: List[Inline[u16, 4]],
+    weights: List[math3d.Vec4],
+}
+
+/// Offsets that a morph target adds to each vertex. An absent attribute is an empty list.
+pub type Target: codec {
+    positions: List[math3d.Vec3],
+    normals: List[math3d.Vec3],
+    tangents: List[math3d.Vec3],
+}
+
+/// Each attribute holds `vertices` values, or none when the file does not give it. Colors without
+/// alpha get 1. Every index is less than `vertices`.
+pub type Primitive: codec {
+    topology: Topology,
+    vertices: u32,
+    positions: List[math3d.Vec3],
+    normals: List[math3d.Vec3],
+    tangents: List[math3d.Vec4],
+    texcoords: List[List[math3d.Vec2]],
+    colors: List[List[math3d.Vec4]],
+    influences: List[Influences],
+    indices: Option[List[u32]],
+    material: Option[u32],
+    targets: List[Target],
+}
+
+pub type Mesh: codec {
+    name: Option[String],
+    primitives: List[Primitive],
+    weights: List[f32],
+}
+
+pub type Node: codec {
+    name: Option[String],
+    parent: Option[u32],
+    transform: math3d.Transform,
+    mesh: Option[u32],
+    skin: Option[u32],
+}
+
+/// `joints` are node indices. `inverse_bind[i]` belongs to `joints[i]`.
+pub type Skin: codec {
+    name: Option[String],
+    joints: List[u32],
+    inverse_bind: List[math3d.Mat4],
+}
+
+pub type Path: key + codec = Translation | Rotation | Scale | Weights
+
+pub type Interpolation: key + codec = Step | Linear | CubicSpline
+
+/// `values` holds the components of each key in order. A cubic spline key holds its in-tangent,
+/// value and out-tangent, with tangents per second.
+pub type Channel: codec {
+    node: u32,
+    path: Path,
+    interpolation: Interpolation,
+    times_ns: List[u64],
+    values: List[f32],
+}
+
+pub type Animation: codec {
+    name: Option[String],
+    channels: List[Channel],
+}
+
+/// An image index and the texture coordinate set that addresses it.
+pub type Texture: codec {
+    image: Option[u32],
+    texcoord: u32,
+}
+
+pub type Alpha: codec = Opaque | Mask(f32) | Blend
+
+/// Colour factors are linear. Base colour and emissive textures are sRGB.
+pub type Material: codec {
+    name: Option[String],
+    base_color: math3d.Vec4,
+    base_color_texture: Option[Texture],
+    metallic: f32,
+    roughness: f32,
+    metallic_roughness_texture: Option[Texture],
+    normal_texture: Option[Texture],
+    normal_scale: f32,
+    occlusion_texture: Option[Texture],
+    occlusion_strength: f32,
+    emissive: math3d.Vec3,
+    emissive_texture: Option[Texture],
+    alpha: Alpha,
+    double_sided: bool,
+}
+
+pub type ImageFormat: key + codec = Png | Jpeg
+
+pub type Image: codec {
+    name: Option[String],
+    format: ImageFormat,
+    data: Bytes,
+}
+
+/// Objects keep their order in the file, so an index in the file is an index here. `scenes` lists
+/// root nodes.
+pub type Document: codec {
+    scene: Option[u32],
+    scenes: List[List[u32]],
+    nodes: List[Node],
+    meshes: List[Mesh],
+    skins: List[Skin],
+    animations: List[Animation],
+    materials: List[Material],
+    images: List[Image],
+}
+
+/// SHA-256 of the canonical encoding of the decoded document. It depends on the content, not on
+/// the container, the JSON spelling or the host.
+pub fn hash(document: Document) -> Inline[u8, 32] {
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of::[Document](), mut out, document))
+    std.sha256.hash(out)
+}
+
+type Budget {
+    left: u64,
+}
+
+fn spend(mut budget: Budget, n: u64) -> Result[(), Error] {
+    if n > budget.left {
+        return Error(TooLarge(DecodedBytes))
+    }
+    budget.left -= n
+    Ok(())
+}
+
+fn index(section: Section, at: u32, i: u32, count: u64) -> Result[u64, Error] {
+    let n: u64 = int.widen(i)
+    if n >= count {
+        return Error(Invalid(section, at, BadReference))
+    }
+    Ok(n)
+}
+
+// The JSON text and the binary chunk.
+fn container(data: Bytes) -> Result[((u64, u64), Option[(u64, u64)]), Error] {
+    let size = list.len(data)
+    if size < 4 || list.slice(data, 0, 4) != b"glTF" {
+        return Ok(((0, size), None))
+    }
+    if size < 12 {
+        return Error(BadContainer(TruncatedHeader))
+    }
+    let version: u32 = list.word_le(data, 4)
+    if version != 2 {
+        return Error(UnsupportedVersion("GLB \(version)"))
+    }
+    if int.widen(list.word_le::[u32](data, 8)) != size {
+        return Error(BadContainer(WrongLength))
+    }
+    let mut json: Option[(u64, u64)] = None
+    let mut binary: Option[(u64, u64)] = None
+    let mut at = 12u64
+    let mut position = 0u64
+    while at < size {
+        if size - at < 8 {
+            return Error(BadContainer(BadChunk))
+        }
+        let length: u64 = int.widen(list.word_le::[u32](data, at))
+        let kind: u32 = list.word_le(data, at + 4)
+        let start = at + 8
+        if length % 4 != 0 || length > size - start {
+            return Error(BadContainer(BadChunk))
+        }
+        let span = (start, start + length)
+        match kind {
+            0x4e4f534a => {
+                if position != 0 {
+                    return Error(BadContainer(BadChunk))
+                }
+                json = Some(span)
+            },
+            0x004e4942 => {
+                if position != 1 {
+                    return Error(BadContainer(BadChunk))
+                }
+                binary = Some(span)
+            },
+            _ => {
+                if position == 0 {
+                    return Error(BadContainer(MissingJson))
+                }
+            },
+        }
+        at = start + length
+        position += 1
+    }
+    match json {
+        Some(span) => Ok((span, binary)),
+        None => Error(BadContainer(MissingJson)),
+    }
+}
+
+fn parse(data: Bytes, span: (u64, u64), limits: Limits) -> Result[Root, Error] {
+    let Some(text) = string.view_utf8(list.slice(data, span.0, span.1)) else {
+        return Error(BadContainer(InvalidUtf8))
+    }
+    let format: std.json.Format[
+        WireRoot,
+    ] = std.json.interop_with(IgnoreUnknown, CamelCase) ?=> BadJson
+    let parsed = isolate(
+        fn() -> Result[WireRoot, std.json.TypedError] {
+            std.json.from_string(format, text, limits.json_memory)
+        },
+    )
+    let settled = match take parsed {
+        Ok(Ok(take outcome)) => outcome,
+        Ok(Error(_)) | Error(_) => return Error(TooLarge(JsonMemory)),
+    }
+    let root = match take settled {
+        Ok(take w) => filled(take w),
+        Error(take e) => {
+            if let Capacity(_) = e {
+                return Error(TooLarge(JsonMemory))
+            }
+            return Error(BadJson(take e))
+        },
+    }
+    if !string.starts_with(root.asset.version, "2.") {
+        return Error(UnsupportedVersion(string.from(root.asset.version)))
+    }
+    if let Some(least) = root.asset.min_version {
+        if least != "2.0" {
+            return Error(UnsupportedVersion(string.from(least)))
+        }
+    }
+    if !list.is_empty(root.extensions_required) {
+        return Error(UnsupportedExtension(string.from(root.extensions_required[0])))
+    }
+    Ok(take root)
+}
+
+fn checked(data: Bytes, limits: Limits) -> Result[(Root, Option[(u64, u64)]), Error] {
+    if list.len(data) > limits.input_bytes {
+        return Error(TooLarge(InputBytes))
+    }
+    let (json, binary) = container(data)?
+    let root = parse(data, json, limits)?
+    Ok((take root, binary))
+}
+
+fn note(uri: Option[String], mut seen: Map[String, ()], mut out: List[String]) {
+    if let Some(u) = uri {
+        if !string.starts_with(u, "data:") && option.is_none(map.get(seen, u)) {
+            map.insert(mut seen, string.from(u), ())
+            list.push(mut out, string.from(u))
+        }
+    }
+}
+
+/// The external URIs that `decode` needs, in file order and without repeats.
+pub fn external(data: Bytes, limits: Limits) -> Result[List[String], Error] {
+    let (root, _) = checked(data, limits)?
+    let mut seen: Map[String, ()] = map.new()
+    let mut out: List[String] = list.new()
+    for b in root.buffers {
+        note(b.uri, mut seen, mut out)
+    }
+    for i in root.images {
+        note(i.uri, mut seen, mut out)
+    }
+    Ok(take out)
+}
+
+/// Decode a `.gltf` or `.glb` file. `resources` supplies each external URI. Extensions that the
+/// file requires are refused, and optional ones are ignored.
+pub fn decode(data: Bytes, resources: List[Resource], limits: Limits) -> Result[Document, Error] {
+    let (root, binary) = checked(data, limits)?
+    let mut budget = Budget(left: limits.decoded_bytes)
+    let mut buffers: List[Bytes] = list.with_capacity(list.len(root.buffers))
+    let mut at = 0u32
+    for b in root.buffers {
+        list.push(mut buffers, buffer(b, at, data, binary, resources, mut budget)?)
+        at += 1
+    }
+    check_views(root)?
+    check_accessors(root)?
+    let images = read_images(root, buffers, resources, mut budget)?
+    let materials = read_materials(root)?
+    let meshes = read_meshes(root, buffers, mut budget)?
+    let nodes = read_nodes(root)?
+    let (scene, scenes) = read_scenes(root, nodes)?
+    let skins = read_skins(root, buffers, mut budget)?
+    check_skinning(nodes, meshes, skins)?
+    let animations = read_animations(root, buffers, meshes, nodes, mut budget)?
+    Ok(Document(
+        scene: scene,
+        scenes: take scenes,
+        nodes: take nodes,
+        meshes: take meshes,
+        skins: take skins,
+        animations: take animations,
+        materials: take materials,
+        images: take images,
+    ))
+}
+
+// The declared media type is not used: images are recognised by their signature.
+fn data_uri(uri: String, section: Section, at: u32, mut budget: Budget) -> Result[Bytes, Error] {
+    let Some(comma) = string.find(uri, 0, ",") else {
+        return Error(Invalid(section, at, BadUri))
+    }
+    if !string.ends_with(string.slice(uri, 0, comma), ";base64") {
+        return Error(Invalid(section, at, BadUri))
+    }
+    let text = string.slice(uri, comma + 1, string.byte_len(uri))
+    spend(mut budget, string.byte_len(text) / 4 * 3)?
+    Ok(std.base64.decode_to_bytes(text) ?=> |_| Invalid(section, at, BadUri))
+}
+
+fn supplied(uri: String, resources: List[Resource], mut budget: Budget) -> Result[Bytes, Error] {
+    for r in resources {
+        if r.uri == uri {
+            spend(mut budget, list.len(r.data))?
+            return Ok(clone(r.data))
+        }
+    }
+    Error(MissingResource(string.from(uri)))
+}
+
+fn buffer(
+    b: WireBuffer,
+    at: u32,
+    data: Bytes,
+    binary: Option[(u64, u64)],
+    resources: List[Resource],
+    mut budget: Budget,
+) -> Result[Bytes, Error] {
+    let mut out = match b.uri {
+        Some(uri) => {
+            if string.starts_with(uri, "data:") {
+                data_uri(uri, Buffers, at, mut budget)?
+            } else {
+                supplied(uri, resources, mut budget)?
+            }
+        },
+        None => {
+            let Some((start, end)) = binary else {
+                return Error(Invalid(Buffers, at, BadReference))
+            }
+            if at != 0 {
+                return Error(Invalid(Buffers, at, BadReference))
+            }
+            spend(mut budget, end - start)?
+            clone(list.slice(data, start, end))
+        },
+    }
+    if b.byte_length == 0 || b.byte_length > list.len(out) {
+        return Error(Invalid(Buffers, at, BadRange))
+    }
+    list.truncate(mut out, b.byte_length)
+    Ok(take out)
+}
+
+fn read_images(
+    root: Root,
+    buffers: List[Bytes],
+    resources: List[Resource],
+    mut budget: Budget,
+) -> Result[List[Image], Error] {
+    let mut out: List[Image] = list.with_capacity(list.len(root.images))
+    let mut at = 0u32
+    for i in root.images {
+        let data = match (i.uri, i.buffer_view) {
+            (Some(uri), None) => {
+                if string.starts_with(uri, "data:") {
+                    data_uri(uri, Images, at, mut budget)?
+                } else {
+                    supplied(uri, resources, mut budget)?
+                }
+            },
+            (None, Some(v)) => {
+                let view_at = index(Images, at, v, list.len(root.buffer_views))?
+                let v = view root.buffer_views[view_at]
+                spend(mut budget, v.byte_length)?
+                let source = view buffers[int.widen(v.buffer)]
+                clone(list.slice(source, v.byte_offset, v.byte_offset + v.byte_length))
+            },
+            _ => return Error(Invalid(Images, at, BadReference)),
+        }
+        let format = if starts(data, b"\x89PNG\r\n\x1a\n") {
+            Png
+        } else if starts(data, b"\xff\xd8\xff") {
+            Jpeg
+        } else {
+            return Error(Invalid(Images, at, BadFormat))
+        }
+        list.push(mut out, Image(name: clone(i.name), format: format, data: take data))
+        at += 1
+    }
+    Ok(take out)
+}
+
+fn starts(data: Bytes, prefix: Bytes) -> bool noalloc {
+    list.len(data) >= list.len(prefix) && list.slice(data, 0, list.len(prefix)) == prefix
+}
+
+fn texture(root: Root, at: u32, t: Option[WireTextureInfo]) -> Result[Option[Texture], Error] {
+    let Some(info) = t else {
+        return Ok(None)
+    }
+    let i = index(Materials, at, info.index, list.len(root.textures))?
+    let image = root.textures[i].source
+    if let Some(s) = image {
+        let _ = index(Textures, info.index, s, list.len(root.images))?
+    }
+    Ok(Some(Texture(image: image, texcoord: info.tex_coord)))
+}
+
+fn unit(at: u32, x: f32) -> Result[f32, Error] {
+    if !(x >= 0.0f32 && x <= 1.0f32) {
+        return Error(Invalid(Materials, at, BadValue))
+    }
+    Ok(x)
+}
+
+fn read_materials(root: Root) -> Result[List[Material], Error] {
+    let mut out: List[Material] = list.with_capacity(list.len(root.materials))
+    let mut at = 0u32
+    for m in root.materials {
+        let mut plain = WirePbr(
+            base_color_factor: None,
+            base_color_texture: None,
+            metallic_factor: 1.0,
+            roughness_factor: 1.0,
+            metallic_roughness_texture: None,
+        )
+        if let Some(given) = m.pbr_metallic_roughness {
+            plain = given
+        }
+        let p = plain
+        let color = option.unwrap_or(p.base_color_factor, [1.0f32; 4])
+        for k in 0u64 .. 4 {
+            let _ = unit(at, color[k])?
+        }
+        let glow = option.unwrap_or(m.emissive_factor, [0.0f32; 3])
+        for k in 0u64 .. 3 {
+            let _ = unit(at, glow[k])?
+        }
+        let alpha = match m.alpha_mode {
+            "OPAQUE" => Opaque,
+            "MASK" => Mask(m.alpha_cutoff),
+            "BLEND" => Blend,
+            _ => return Error(Invalid(Materials, at, BadType)),
+        }
+        let normal_scale = match m.normal_texture {
+            Some(t) => t.scale,
+            None => 1.0f32,
+        }
+        if !(m.alpha_cutoff >= 0.0f32)
+            || !float.is_finite(m.alpha_cutoff)
+            || !float.is_finite(normal_scale) {
+            return Error(Invalid(Materials, at, BadValue))
+        }
+        let strength = match m.occlusion_texture {
+            Some(t) => unit(at, t.strength)?,
+            None => 1.0f32,
+        }
+        list.push(
+            mut out,
+            Material(
+                name: clone(m.name),
+                base_color: math3d.vec4.new(color[0], color[1], color[2], color[3]),
+                base_color_texture: texture(root, at, p.base_color_texture)?,
+                metallic: unit(at, p.metallic_factor)?,
+                roughness: unit(at, p.roughness_factor)?,
+                metallic_roughness_texture: texture(root, at, p.metallic_roughness_texture)?,
+                normal_texture: texture(root, at, m.normal_texture)?,
+                normal_scale: normal_scale,
+                occlusion_texture: texture(root, at, m.occlusion_texture)?,
+                occlusion_strength: strength,
+                emissive: math3d.vec3.new(glow[0], glow[1], glow[2]),
+                emissive_texture: texture(root, at, m.emissive_texture)?,
+                alpha: alpha,
+                double_sided: m.double_sided,
+            ),
+        )
+        at += 1
+    }
+    Ok(take out)
+}

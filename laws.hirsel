@@ -1,0 +1,644 @@
+const ROOMY: Limits = Limits(input_bytes: 65536, json_memory: 4194304, decoded_bytes: 1048576)
+
+fn bin(name: String) -> List[Resource] {
+    [Resource(uri: string.from(name), data: clone(bytebuf.as_bytes(TRIANGLE_BIN)))]
+}
+
+fn sample(data: FrozenBytes) -> Document {
+    result.unwrap(decode(bytebuf.as_bytes(data), [], ROOMY))
+}
+
+fn near(a: f32, b: f32) -> bool {
+    float.abs(a - b) < 0.0001f32
+}
+
+fn at3(v: math3d.Vec3, x: f32, y: f32, z: f32) -> bool {
+    near(v.x, x) && near(v.y, y) && near(v.z, z)
+}
+
+fn word(mut out: Bytes, x: u64) {
+    let n: u32 = int.narrow(x)
+    list.put_word_le(mut out, n)
+}
+
+fn chunk(mut out: Bytes, kind: Bytes, data: Bytes, pad: u8) {
+    let padded = (list.len(data) + 3) / 4 * 4
+    word(mut out, padded)
+    list.append(mut out, kind)
+    list.append(mut out, data)
+    list.fill(mut out, padded - list.len(data), pad)
+}
+
+fn glb(json: String, binary: Bytes) -> Bytes {
+    let mut chunks: Bytes = list.new()
+    chunk(mut chunks, b"JSON", string.as_bytes(json), b' ')
+    chunk(mut chunks, b"BIN\0", binary, 0u8)
+    let mut out: Bytes = clone(b"glTF\x02\0\0\0")
+    word(mut out, 12 + list.len(chunks))
+    list.append(mut out, chunks)
+    take out
+}
+
+// Its buffer is the one of the Triangle sample: the shorts 0, 1, 2 and 0, then the points
+// (0, 0, 0), (1, 0, 0) and (0, 1, 0). Accessor 2 reads 0 and 1 from the middle of the points.
+const SCENE: String =
+    #|{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,2]}],
+    #|"nodes":[{"children":[1]},{"mesh":0,"skin":0},{"name":"c"}],
+    #|"meshes":[{"primitives":[{"attributes":{"POSITION":1},"indices":0,"material":0}]}],
+    #|"skins":[{"joints":[0,2]}],
+    #|"materials":[{"normalTexture":{"index":0},"alphaMode":"MASK"}],
+    #|"textures":[{"source":0}],
+    #|"images":[{"uri":"data:image/png;base64,iVBORw0KGgo="}],
+    #|"animations":[{"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],
+    #|"samplers":[{"input":2,"output":3,"interpolation":"LINEAR"}]}],
+    #|"buffers":[{"uri":"b.bin","byteLength":44}],
+    #|"bufferViews":[{"buffer":0,"byteLength":6},{"buffer":0,"byteOffset":8,"byteLength":36}],
+    #|"accessors":[{"bufferView":0,"componentType":5123,"count":3,"type":"SCALAR"},
+    #|{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+    #|{"bufferView":1,"byteOffset":8,"componentType":5126,"count":2,"type":"SCALAR"},
+    #|{"bufferView":1,"byteOffset":0,"componentType":5126,"count":2,"type":"VEC3"}]}
+
+fn edited(text: String, from: String, to: String) -> String {
+    let at = option.unwrap(string.find(text, 0, from))
+    let end = at + string.byte_len(from)
+    let mut out = string.from(string.slice(text, 0, at))
+    string.push(mut out, to)
+    string.push(mut out, string.slice(text, end, string.byte_len(text)))
+    take out
+}
+
+fn read(text: String) -> Result[Document, Error] {
+    decode(string.as_bytes(text), bin("b.bin"), ROOMY)
+}
+
+fn scene_with(from: String, to: String) -> Document {
+    result.unwrap(read(edited(SCENE, from, to)))
+}
+
+@test
+fn samples_hold_the_values_in_their_files() {
+    let triangle = result.unwrap(decode(bytebuf.as_bytes(TRIANGLE), bin("Triangle.bin"), ROOMY))
+    let t = view triangle.meshes[0].primitives[0]
+    assert(t.topology == Triangles && t.vertices == 3)
+    assert(option.unwrap(clone(t.indices)) == [0, 1, 2])
+    assert(at3(t.positions[1], 1.0, 0.0, 0.0) && at3(t.positions[2], 0.0, 1.0, 0.0))
+
+    let sparse = sample(SPARSE)
+    let s = view sparse.meshes[0].primitives[0]
+    assert(s.vertices == 14 && at3(s.positions[7], 0.0, 1.0, 0.0))
+    assert(at3(s.positions[8], 1.0, 2.0, 0.0))
+    assert(at3(s.positions[10], 3.0, 3.0, 0.0))
+    assert(at3(s.positions[12], 5.0, 4.0, 0.0))
+    assert(at3(s.positions[13], 6.0, 1.0, 0.0))
+
+    let colors = sample(VERTEX_COLORS)
+    let c = view colors.meshes[0].primitives[0]
+    assert(at3(c.normals[0], 0.0, 0.0, -1.0) && at3(c.normals[23], 0.0, -1.0, 0.0))
+    let yellow = c.colors[0][2]
+    assert(near(yellow.x, 1.0) && near(yellow.y, 1.0) && near(yellow.z, 0.0) && near(yellow.w, 1.0))
+
+    let morph = sample(MORPH)
+    let m = view morph.meshes[0]
+    assert(near(m.weights[0], 0.5) && near(m.weights[1], 0.5))
+    assert(at3(m.primitives[0].targets[0].positions[2], -1.0, 1.0, 0.0))
+    assert(at3(m.primitives[0].targets[1].positions[2], 1.0, 1.0, 0.0))
+    let weights = view morph.animations[0].channels[0]
+    assert(weights.path == Weights && weights.times_ns[4] == 4000000000)
+    assert(list.len(weights.values) == 10 && near(weights.values[3], 1.0))
+
+    let modes = sample(PRIMITIVE_MODES)
+    let expected: List[
+        Topology,
+    ] = [Points, Lines, LineLoop, LineStrip, Triangles, TriangleStrip, TriangleFan]
+    for i in 0u64 .. 7 {
+        assert(modes.meshes[i].primitives[0].topology == expected[i])
+        assert(option.unwrap(modes.nodes[i].mesh) == int.narrow(i))
+    }
+
+    let boxes = sample(INTERPOLATION)
+    assert(boxes.images[0].format == Png && option.is_some(boxes.materials[1].base_color_texture))
+    let digest = std.sha256.hash(boxes.images[0].data)
+    assert(digest[0] == 0xdc && digest[1] == 0x89 && digest[2] == 0xee && digest[31] == 0xb4)
+    let corner = boxes.meshes[1].primitives[0].texcoords[0][3]
+    assert(near(corner.x, 1.0) && near(corner.y, 1.0))
+}
+
+// The stride-4 view starts at the third float of the buffer, so its rows are the bytes of 0.0, 1.0
+// and 0.0. The last two bytes of 1.0 are 0x80 and 0x3f.
+@test
+fn small_integers_are_strided_and_normalized() {
+    let mut text = edited(
+        SCENE,
+        "\"byteLength\":36}",
+        "\"byteLength\":36},{\"buffer\":0,\"byteOffset\":16,\"byteLength\":12,\"byteStride\":4}",
+    )
+    text = edited(
+        text,
+        "\"count\":2,\"type\":\"VEC3\"}",
+        "\"count\":2,\"type\":\"VEC3\"},{\"bufferView\":2,\"byteOffset\":2,\"componentType\":5121,\"normalized\":true,\"count\":3,\"type\":\"VEC2\"},{\"bufferView\":2,\"byteOffset\":4,\"componentType\":5120,\"normalized\":true,\"count\":2,\"type\":\"VEC4\"}",
+    )
+    text = edited(text, "\"POSITION\":1", "\"POSITION\":1,\"TEXCOORD_0\":4")
+    text = edited(text, "\"output\":3", "\"output\":5")
+    text = edited(text, "\"translation\"", "\"rotation\"")
+    let d = result.unwrap(read(text))
+    let uv = d.meshes[0].primitives[0].texcoords[0][1]
+    assert(near(uv.x, 128.0 / 255.0) && near(uv.y, 63.0 / 255.0))
+    let turns = view d.animations[0].channels[0].values
+    assert(near(turns[2], -1.0) && near(turns[3], 63.0 / 127.0))
+}
+
+// Each matrix must do to a point what its columns say: x * c0 + y * c1 + z * c2 + c3.
+@test
+fn node_matrices_become_the_same_transform() {
+    let cases: List[
+        Inline[f32, 16],
+    ] = [
+        [0.0, 2.0, 0.0, 0.0, -3.0, 0.0, 0.0, 0.0, 0.0, 0.0, -4.0, 0.0, 1.0, 2.0, 3.0, 1.0],
+        [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    ]
+    for m in cases {
+        let mut list_ = string.new()
+        for k in 0u64 .. 16 {
+            string.push(mut list_, "\(m[k])")
+            if k < 15 {
+                string.push(mut list_, ",")
+            }
+        }
+        let d = scene_with("\"name\":\"c\"", "\"matrix\":[\(list_)]")
+        let got = math3d.transform.matrix(d.nodes[2].transform)
+        let p = math3d.mat4.transform_point(got, math3d.vec3.new(1.0, 2.0, 3.0))
+        assert(at3(
+            p,
+            m[0] + 2.0 * m[4] + 3.0 * m[8] + m[12],
+            m[1] + 2.0 * m[5] + 3.0 * m[9] + m[13],
+            m[2] + 2.0 * m[6] + 3.0 * m[10] + m[14],
+        ))
+    }
+}
+
+// At one second the upper joint has turned a quarter about z at (0, 1, 0). The top left vertex
+// (-0.5, 2) follows it to (-1, 0.5). The joint takes vertex 2 from (-0.5, 0.5) to (0.5, 0.5), and a
+// quarter of the weight is a quarter of the way: (-0.25, 0.5).
+@test
+fn a_skinned_sample_bends_at_its_joint() {
+    let d = sample(SKIN)
+    let rig = skin_rig(d, 0)
+    let walk = result.unwrap(clip(d, 0, rig, 0))
+    let mut pose = math3d.skeleton.pose(rig.skeleton)
+    result.unwrap(anim.sample(walk, 1000000000, anim.Clamp, rig.rest, mut pose))
+    let id = math3d.mat4.identity()
+    let mut models: List[math3d.Mat4] = list.new()
+    list.fill(mut models, math3d.skeleton.joint_count(rig.skeleton), id)
+    result
+        .unwrap(math3d.skeleton.local_to_model(
+        rig.skeleton,
+        pose,
+        None,
+        math3d.skeleton.all(rig.skeleton),
+        mut models,
+        0,
+    ))
+    let mut matrices: List[math3d.Mat4] = [id, id]
+    result.unwrap(math3d.skeleton.skin_matrices(rig.palette, view models, mut matrices, 0))
+    let mesh = view d.meshes[0].primitives[0]
+    let mut bent: List[math3d.Vec3] = list.new()
+    for v in 0u64 .. 10 {
+        let joints = mesh.influences[0].joints[v]
+        let w = mesh.influences[0].weights[v]
+        let first = math3d.mat4.transform_point(matrices[int.widen(joints[0])], mesh.positions[v])
+        let second = math3d.mat4.transform_point(matrices[int.widen(joints[1])], mesh.positions[v])
+        list.push(
+            mut bent,
+            math3d.vec3.add(math3d.vec3.scale(first, w.x), math3d.vec3.scale(second, w.y)),
+        )
+    }
+    assert(at3(bent[8], -1.0, 0.5, 0.0) && at3(bent[2], -0.25, 0.5, 0.0))
+    assert(at3(bent[0], -0.5, 0.0, 0.0))
+}
+
+fn posed(d: Document, animation: u32, node: u32, time_ns: u64) -> math3d.Transform {
+    let rig = node_rig(d)
+    let moving = result.unwrap(clip(d, animation, rig, 4))
+    let mut pose = math3d.skeleton.pose(rig.skeleton)
+    result.unwrap(anim.sample(moving, time_ns, anim.Clamp, rig.rest, mut pose))
+    for j in 0u64 .. list.len(rig.nodes) {
+        if rig.nodes[j] == node {
+            return result.unwrap(math3d.skeleton.joint(pose, j))
+        }
+    }
+    fail("the rig has no such node")
+}
+
+// The scale goes from 1 to 0 in the first half second. A cubic spline with flat tangents is
+// 2u^3 - 3u^2 + 1 there, which is 27/32 at a quarter of the way.
+@test
+fn clips_interpolate_as_each_channel_says() {
+    let d = sample(INTERPOLATION)
+    assert(near(posed(d, 0, 0, 499999999).scale.x, 1.0))
+    assert(near(posed(d, 0, 0, 500000000).scale.x, 0.0))
+    assert(near(posed(d, 1, 1, 125000000).scale.x, 0.75))
+    assert(near(posed(d, 2, 2, 125000000).scale.x, 27.0 / 32.0))
+    let Error(SplineSegments) = clip(d, 2, node_rig(d), 0) else {
+        fail("cut a spline into no pieces")
+    }
+
+    let mut text = edited(
+        SCENE,
+        "\"path\":\"translation\"}}",
+        "\"path\":\"translation\"}},{\"sampler\":1,\"target\":{\"node\":0,\"path\":\"scale\"}}",
+    )
+    text = edited(
+        text,
+        "\"interpolation\":\"LINEAR\"}",
+        "\"interpolation\":\"LINEAR\"},{\"input\":2,\"output\":4,\"interpolation\":\"STEP\"}",
+    )
+    text = edited(
+        text,
+        "\"count\":2,\"type\":\"VEC3\"}",
+        "\"count\":2,\"type\":\"VEC3\"},{\"bufferView\":1,\"byteOffset\":12,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}",
+    )
+    let mixed = result.unwrap(read(text))
+    let half = posed(mixed, 0, 0, 500000000)
+    assert(at3(half.translation, 0.5, 0.0, 0.0) && at3(half.scale, 1.0, 0.0, 0.0))
+    assert(at3(posed(mixed, 0, 0, 999999999).scale, 1.0, 0.0, 0.0))
+    assert(at3(posed(mixed, 0, 0, 1000000000).scale, 0.0, 1.0, 0.0))
+}
+
+type Fault {
+    from: String,
+    to: String,
+    section: Section,
+    at: u32,
+    issue: Issue,
+}
+
+fn fault(from: String, to: String, section: Section, at: u32, issue: Issue) -> Fault {
+    Fault(from: string.from(from), to: string.from(to), section: section, at: at, issue: issue)
+}
+
+@test
+fn malformed_objects_are_refused_where_they_are() -> Result[(), String] {
+    let first = "\"bufferView\":0,\"componentType\":5123,\"count\":3"
+    let points = "\"bufferView\":1,\"componentType\":5126,\"count\":3"
+    let last = "\"byteOffset\":0,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\""
+    let channel = "{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}}"
+    let image = "data:image/png;base64,iVBORw0KGgo="
+    let faults: List[
+        Fault,
+    ] = [
+        fault("\"byteLength\":44", "\"byteLength\":45", Buffers, 0, BadRange),
+        fault("\"uri\":\"b.bin\",", "", Buffers, 0, BadReference),
+        fault("\"uri\":\"b.bin\"", "\"uri\":\"data:,x\"", Buffers, 0, BadUri),
+        fault("\"byteLength\":36", "\"byteLength\":37", BufferViews, 1, BadRange),
+        fault(
+            "\"byteOffset\":8,\"byteLength\"",
+            "\"byteOffset\":18446744073709551612,\"byteLength\"",
+            BufferViews,
+            1,
+            BadRange,
+        ),
+        fault(
+            "{\"buffer\":0,\"byteLength\":6",
+            "{\"buffer\":1,\"byteLength\":6",
+            BufferViews,
+            0,
+            BadReference,
+        ),
+        fault(
+            "\"byteLength\":36",
+            "\"byteLength\":36,\"byteStride\":6",
+            BufferViews,
+            1,
+            BadAlignment,
+        ),
+        fault(first, "\"bufferView\":0,\"componentType\":5124,\"count\":3", Accessors, 0, BadType),
+        fault(first, "\"bufferView\":0,\"componentType\":5123,\"count\":4", Accessors, 0, BadRange),
+        fault(first, "\"bufferView\":0,\"componentType\":5123,\"count\":0", Accessors, 0, BadCount),
+        fault(
+            first,
+            "\"bufferView\":9,\"componentType\":5123,\"count\":3",
+            Accessors,
+            0,
+            BadReference,
+        ),
+        fault(
+            points,
+            "\"bufferView\":1,\"componentType\":5126,\"count\":4294967295",
+            Accessors,
+            1,
+            BadRange,
+        ),
+        fault(
+            points,
+            "\"bufferView\":1,\"byteOffset\":18446744073709551612,\"componentType\":5126,\"count\":3",
+            Accessors,
+            1,
+            BadRange,
+        ),
+        fault(
+            last,
+            "\"byteOffset\":2,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"",
+            Accessors,
+            3,
+            BadAlignment,
+        ),
+        fault(
+            last,
+            "\"byteOffset\":0,\"componentType\":5126,\"count\":2,\"type\":\"VEC5\"",
+            Accessors,
+            3,
+            BadType,
+        ),
+        // The bytes 0 and 0 are not increasing indices.
+        fault(
+            points,
+            "\"componentType\":5126,\"count\":3,\"sparse\":{\"count\":2,\"indices\":{\"bufferView\":0,\"componentType\":5121},\"values\":{\"bufferView\":1}}",
+            Accessors,
+            1,
+            BadIndex,
+        ),
+        fault(
+            points,
+            "\"componentType\":5126,\"count\":3,\"sparse\":{\"count\":4,\"indices\":{\"bufferView\":0,\"componentType\":5121},\"values\":{\"bufferView\":1}}",
+            Accessors,
+            1,
+            BadCount,
+        ),
+        fault("\"indices\":0", "\"indices\":0,\"mode\":7", Meshes, 0, BadType),
+        fault("\"indices\":0", "\"indices\":0,\"mode\":1", Meshes, 0, BadCount),
+        fault("\"POSITION\":1", "\"POSITION\":0", Accessors, 0, BadType),
+        fault("\"POSITION\":1", "\"POSITION\":4", Meshes, 0, BadReference),
+        fault("\"POSITION\":1", "\"POSITION\":1,\"NORMAL\":3", Meshes, 0, BadCount),
+        // Two points, but an index of 2.
+        fault("\"POSITION\":1", "\"POSITION\":3", Meshes, 0, BadIndex),
+        fault("\"POSITION\":1", "\"POSITION\":1,\"JOINTS_0\":1", Meshes, 0, BadReference),
+        fault("\"material\":0", "\"material\":1", Meshes, 0, BadReference),
+        fault("\"children\":[1]", "\"children\":[0]", Nodes, 0, BadHierarchy),
+        fault(
+            "\"mesh\":0,\"skin\"",
+            "\"mesh\":0,\"children\":[0],\"skin\"",
+            Nodes,
+            0,
+            BadHierarchy,
+        ),
+        fault("\"name\":\"c\"", "\"children\":[1]", Nodes, 1, BadHierarchy),
+        fault("\"children\":[1]", "\"children\":[3]", Nodes, 0, BadReference),
+        fault("\"name\":\"c\"", "\"rotation\":[0,0,0,0]", Nodes, 2, BadTransform),
+        fault(
+            "\"name\":\"c\"",
+            "\"matrix\":[1,0,0,0,1,1,0,0,0,0,1,0,0,0,0,1]",
+            Nodes,
+            2,
+            BadTransform,
+        ),
+        fault(
+            "\"name\":\"c\"",
+            "\"matrix\":[1,0,0,1,0,1,0,0,0,0,1,0,0,0,0,1]",
+            Nodes,
+            2,
+            BadTransform,
+        ),
+        fault("\"mesh\":0,\"skin\"", "\"mesh\":1,\"skin\"", Nodes, 1, BadReference),
+        fault("\"nodes\":[0,2]", "\"nodes\":[1]", Scenes, 0, BadHierarchy),
+        fault("\"nodes\":[0,2]", "\"nodes\":[2,0,2]", Scenes, 0, Duplicate),
+        fault("\"scene\":0", "\"scene\":1", Scenes, 1, BadReference),
+        fault("\"joints\":[0,2]", "\"joints\":[2,2]", Skins, 0, Duplicate),
+        fault("\"joints\":[0,2]", "\"joints\":[]", Skins, 0, BadCount),
+        fault("\"joints\":[0,2]", "\"joints\":[0,3]", Skins, 0, BadReference),
+        fault("\"path\":\"translation\"", "\"path\":\"spin\"", Animations, 0, BadType),
+        fault("LINEAR", "EASE", Animations, 0, BadType),
+        fault("\"sampler\":0", "\"sampler\":1", Animations, 0, BadReference),
+        fault("\"output\":3", "\"output\":1", Animations, 0, BadCount),
+        fault(channel, "\(channel),\(channel)", Animations, 0, Duplicate),
+        // The first two floats are both 0.
+        fault("\"byteOffset\":8,\"componentType\"", "\"componentType\"", Animations, 0, BadValue),
+        fault("MASK", "FOG", Materials, 0, BadType),
+        fault("\"alphaMode\"", "\"emissiveFactor\":[0,2,0],\"alphaMode\"", Materials, 0, BadValue),
+        fault(
+            "\"normalTexture\":{\"index\":0",
+            "\"normalTexture\":{\"index\":1",
+            Materials,
+            0,
+            BadReference,
+        ),
+        fault("\"source\":0", "\"source\":1", Textures, 0, BadReference),
+        fault(image, "data:image/png;base64,iVBOR*", Images, 0, BadUri),
+        fault(image, "data:image/png;base64,AAAA", Images, 0, BadFormat),
+    ]
+    result.unwrap(read(SCENE))
+    for f in faults {
+        match read(edited(SCENE, f.from, f.to)) {
+            Error(Invalid(section, at, issue)) => {
+                if section != f.section || at != f.at || issue != f.issue {
+                    return Error("wrong refusal of \(f.to)")
+                }
+            },
+            Ok(_) => return Error("accepted \(f.to)"),
+            Error(
+                TooLarge(_)
+                    | BadContainer(_)
+                    | BadJson(_)
+                    | UnsupportedVersion(_)
+                    | UnsupportedExtension(_)
+                    | MissingResource(_),
+            ) => return Error("other refusal of \(f.to)"),
+        }
+    }
+    let mut resources = bin("b.bin")
+    // The first coordinate becomes an infinity.
+    resources[0].data[10] = 0x80
+    resources[0].data[11] = 0x7f
+    let Error(
+        Invalid(Accessors, 1, BadValue),
+    ) = decode(string.as_bytes(SCENE), resources, ROOMY) else {
+        return Error("accepted an infinite coordinate")
+    }
+    Ok(())
+}
+
+@test
+fn malformed_files_and_unsupported_features_are_refused() {
+    let good = glb("{\"asset\":{\"version\":\"2.0\"}}", b"\x01\x02")
+    result.unwrap(decode(good, [], ROOMY))
+    let Error(BadContainer(TruncatedHeader)) = decode(list.slice(good, 0, 11), [], ROOMY) else {
+        fail("short header")
+    }
+    let Error(BadContainer(WrongLength)) = decode(list.slice(good, 0, 40), [], ROOMY) else {
+        fail("short file")
+    }
+    let mut old = clone(good)
+    old[4] = 1
+    let Error(UnsupportedVersion(_)) = decode(old, [], ROOMY) else {
+        fail("GLB 1")
+    }
+    let mut long = clone(good)
+    long[12] = 0xf0
+    let Error(BadContainer(BadChunk)) = decode(long, [], ROOMY) else {
+        fail("a chunk past the end")
+    }
+    let mut other = clone(good)
+    other[16] = b'X'
+    let Error(BadContainer(MissingJson)) = decode(other, [], ROOMY) else {
+        fail("no JSON chunk")
+    }
+    let Error(BadContainer(MissingJson)) = decode(b"glTF\x02\0\0\0\x0c\0\0\0", [], ROOMY) else {
+        fail("no chunks")
+    }
+    let Error(BadContainer(InvalidUtf8)) = decode(b"{\"asset\":\"\xff\"}", [], ROOMY) else {
+        fail("bad UTF-8")
+    }
+    let Error(BadJson(_)) = decode(b"{\"asset\":{\"version\":\"2.0\"}", [], ROOMY) else {
+        fail("unclosed JSON")
+    }
+    let Error(BadJson(_)) = read(edited(SCENE, "\"count\":3", "\"count\":-3")) else {
+        fail("a negative count")
+    }
+    let Error(
+        UnsupportedVersion(version),
+    ) = decode(b"{\"asset\":{\"version\":\"1.0\"}}", [], ROOMY) else {
+        fail("glTF 1")
+    }
+    assert(version == "1.0")
+    let needs = edited(SCENE, "\"scene\":0", "\"extensionsRequired\":[\"KHR_mesh_quantization\"]")
+    let Error(UnsupportedExtension(extension)) = read(needs) else {
+        fail("a required extension")
+    }
+    assert(extension == "KHR_mesh_quantization")
+    let Error(MissingResource(uri)) = decode(string.as_bytes(SCENE), [], ROOMY) else {
+        fail("a missing buffer")
+    }
+    assert(uri == "b.bin")
+    assert(result.unwrap(external(string.as_bytes(SCENE), ROOMY)) == ["b.bin"])
+}
+
+fn sized(input: u64, json: u64, decoded: u64) -> Limits {
+    Limits(input_bytes: input, json_memory: json, decoded_bytes: decoded)
+}
+
+// The triangle needs 44 bytes for its buffer, 12 for three indices and 36 for three points.
+@test
+fn oversized_files_are_refused_before_they_are_built() {
+    let data = bytebuf.as_bytes(TRIANGLE)
+    let size = list.len(data)
+    let resources = bin("Triangle.bin")
+    result.unwrap(decode(data, resources, sized(size, 4194304, 92)))
+    let Error(TooLarge(DecodedBytes)) = decode(data, resources, sized(size, 4194304, 91)) else {
+        fail("ignored decoded_bytes")
+    }
+    let Error(TooLarge(InputBytes)) = decode(data, resources, sized(size - 1, 4194304, 92)) else {
+        fail("ignored input_bytes")
+    }
+    let points = "\"bufferView\":1,\"componentType\":5126,\"count\":3"
+    let zeros = edited(SCENE, points, "\"componentType\":5126,\"count\":4294967295")
+    let huge = edited(zeros, "\"indices\":0,", "")
+    let Error(TooLarge(DecodedBytes)) = read(huge) else {
+        fail("made four billion zero points")
+    }
+    let mut wide = string.from("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{}")
+    for _ in 0u64 .. 15000 {
+        string.push(mut wide, ",{}")
+    }
+    string.push(mut wide, "]}")
+    let Error(
+        TooLarge(JsonMemory),
+    ) = decode(string.as_bytes(wide), [], sized(65536, 65536, 0)) else {
+        fail("ignored json_memory")
+    }
+    let mut deep = string.from("{\"asset\":{\"version\":\"2.0\"},\"extras\":")
+    for _ in 0u64 .. 60000 {
+        string.push(mut deep, "[")
+    }
+    let Error(_) = decode(string.as_bytes(deep), [], ROOMY) else {
+        fail("accepted unclosed arrays")
+    }
+}
+
+// Whatever a damaged file still decodes to must be safe to use without further checks.
+fn exercise(data: Bytes, resources: List[Resource]) -> bool {
+    let Ok(d) = decode(data, resources, ROOMY) else {
+        return false
+    }
+    for m in d.meshes {
+        for p in m.primitives {
+            for i in option.unwrap_or(clone(p.indices), list.new()) {
+                assert(i < p.vertices)
+            }
+        }
+    }
+    let _ = hash(d)
+    let nodes = node_rig(d)
+    for a in 0u64 .. list.len(d.animations) {
+        let _ = clip(d, int.narrow(a), nodes, 2)
+        for s in 0u64 .. list.len(d.skins) {
+            let _ = clip(d, int.narrow(a), skin_rig(d, int.narrow(s)), 2)
+        }
+    }
+    true
+}
+
+@test
+fn damaged_files_are_refused_or_safe_to_use() {
+    let packed = glb(edited(SCENE, "\"uri\":\"b.bin\",", ""), bytebuf.as_bytes(TRIANGLE_BIN))
+    let files: List[
+        Bytes,
+    ] = [take packed, clone(bytebuf.as_bytes(SKIN)), clone(bytebuf.as_bytes(INTERPOLATION))]
+    let flips: List[u8] = [0x01, 0x04, 0x80]
+    let mut safe = 0u64
+    let mut refused = 0u64
+    for f in files {
+        for n in 0u64 .. list.len(f) / 16 {
+            assert(!exercise(list.slice(f, 0, n * 16), []))
+        }
+        let mut bad = clone(f)
+        for at in 0u64 .. list.len(f) {
+            let flip = flips[at % 3]
+            bad[at] = f[at] ^ flip
+            if exercise(bad, []) {
+                safe += 1
+            } else {
+                refused += 1
+            }
+            bad[at] = f[at]
+        }
+    }
+    assert(safe > 0 && refused > 0)
+}
+
+fn hex(digest: Inline[u8, 32]) -> String {
+    let digits = b"0123456789abcdef"
+    let mut out: Bytes = list.new()
+    for k in 0u64 .. 32 {
+        let b: u64 = int.widen(digest[k])
+        list.push(mut out, digits[b / 16])
+        list.push(mut out, digits[b % 16])
+    }
+    string.from(option.unwrap(string.view_utf8(out)))
+}
+
+// The triangle's digest was worked out separately from the layout that `std.codec` documents. The
+// other two hold decoded animation and image data and must not differ between hosts.
+@test
+fn document_hashes_depend_only_on_the_content() -> Result[(), String] {
+    let text = option.unwrap(string.view_utf8(bytebuf.as_bytes(TRIANGLE)))
+    let plain = result.unwrap(decode(string.as_bytes(text), bin("Triangle.bin"), ROOMY))
+    let inside = glb(
+        edited(text, "\"uri\" : \"Triangle.bin\",", ""),
+        bytebuf.as_bytes(TRIANGLE_BIN),
+    )
+    let packed = result.unwrap(decode(inside, [], ROOMY))
+    let moved = edited(text, "\"mesh\" : 0", "\"mesh\" : 0, \"translation\" : [0, 0, 1]")
+    let other = result.unwrap(decode(string.as_bytes(moved), bin("Triangle.bin"), ROOMY))
+    assert(hash(plain) == hash(packed) && hash(plain) != hash(other))
+    let got = "\(hex(hash(plain)))\n\(hex(hash(sample(SKIN))))\n\(hex(hash(sample(INTERPOLATION))))"
+    let want =
+        #|dc25109bd9d386178158099bc34a2f1b639edc965d2e8f3e115e5224f36e23bc
+        #|c6d40da1095e03da07dbadc1a6c225662fb92921502979ccb5ee295ef08e22e6
+        #|1fbc4bb43c26dce2517af439341f6dec598b79d2765969d8c85fd3efa2236314
+    if got != want {
+        return Error(string.from(got))
+    }
+    Ok(())
+}

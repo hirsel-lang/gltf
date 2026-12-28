@@ -1,0 +1,346 @@
+type Component: key = I8 | U8 | I16 | U16 | U32 | F32
+
+fn component(code: u32) -> Option[Component] noalloc {
+    match code {
+        5120 => Some(I8),
+        5121 => Some(U8),
+        5122 => Some(I16),
+        5123 => Some(U16),
+        5125 => Some(U32),
+        5126 => Some(F32),
+        _ => None,
+    }
+}
+
+fn component_size(c: Component) -> u64 noalloc {
+    match c {
+        I8 | U8 => 1,
+        I16 | U16 => 2,
+        U32 | F32 => 4,
+    }
+}
+
+// Columns and rows.
+fn shape(name: String) -> Option[(u64, u64)] noalloc {
+    match name {
+        "SCALAR" => Some((1, 1)),
+        "VEC2" => Some((1, 2)),
+        "VEC3" => Some((1, 3)),
+        "VEC4" => Some((1, 4)),
+        "MAT2" => Some((2, 2)),
+        "MAT3" => Some((3, 3)),
+        "MAT4" => Some((4, 4)),
+        _ => None,
+    }
+}
+
+// Matrix columns start on four-byte boundaries.
+fn element_size(columns: u64, rows: u64, c: Component) -> u64 noalloc {
+    if columns == 1 {
+        rows * component_size(c)
+    } else {
+        columns * ((rows * component_size(c) + 3) & ~3u64)
+    }
+}
+
+fn check_views(root: Root) -> Result[(), Error] {
+    let mut at = 0u32
+    for v in root.buffer_views {
+        let b = index(BufferViews, at, v.buffer, list.len(root.buffers))?
+        let length = root.buffers[b].byte_length
+        if v.byte_length == 0 || v.byte_offset > length || v.byte_length > length - v.byte_offset {
+            return Error(Invalid(BufferViews, at, BadRange))
+        }
+        if let Some(stride) = v.byte_stride {
+            if stride < 4 || stride > 252 || stride % 4 != 0 {
+                return Error(Invalid(BufferViews, at, BadAlignment))
+            }
+        }
+        at += 1
+    }
+    Ok(())
+}
+
+fn check_span(
+    root: Root,
+    at: u32,
+    view_index: u32,
+    offset: u64,
+    count: u64,
+    stride: u64,
+    size: u64,
+    unit: u64,
+) -> Result[(), Error] {
+    let v = view root.buffer_views[index(Accessors, at, view_index, list.len(root.buffer_views))?]
+    if offset % unit != 0 || (v.byte_offset + offset % unit) % unit != 0 || stride % unit != 0 {
+        return Error(Invalid(Accessors, at, BadAlignment))
+    }
+    if stride < size {
+        return Error(Invalid(Accessors, at, BadRange))
+    }
+    if offset > v.byte_length || size > v.byte_length - offset {
+        return Error(Invalid(Accessors, at, BadRange))
+    }
+    if count - 1 > (v.byte_length - offset - size) / stride {
+        return Error(Invalid(Accessors, at, BadRange))
+    }
+    Ok(())
+}
+
+fn check_accessors(root: Root) -> Result[(), Error] {
+    let mut at = 0u32
+    for a in root.accessors {
+        let (Some(c), Some((columns, rows))) = (component(a.component_type), shape(a.shape)) else {
+            return Error(Invalid(Accessors, at, BadType))
+        }
+        if a.normalized && (c == U32 || c == F32) {
+            return Error(Invalid(Accessors, at, BadType))
+        }
+        if a.count == 0 || a.count > 0xffffffff {
+            return Error(Invalid(Accessors, at, BadCount))
+        }
+        let size = element_size(columns, rows, c)
+        match a.buffer_view {
+            Some(v) => {
+                let stride = option.unwrap_or(view_stride(root, v), size)
+                check_span(root, at, v, a.byte_offset, a.count, stride, size, component_size(c))?
+            },
+            None => {
+                if a.byte_offset != 0 {
+                    return Error(Invalid(Accessors, at, BadReference))
+                }
+            },
+        }
+        if let Some(s) = a.sparse {
+            if s.count == 0 || s.count > a.count {
+                return Error(Invalid(Accessors, at, BadCount))
+            }
+            let unit = match component(s.indices.component_type) {
+                Some(U8) => 1u64,
+                Some(U16) => 2,
+                Some(U32) => 4,
+                None | Some(I8 | I16 | F32) => return Error(Invalid(Accessors, at, BadType)),
+            }
+            check_span(
+                root,
+                at,
+                s.indices.buffer_view,
+                s.indices.byte_offset,
+                s.count,
+                unit,
+                unit,
+                unit,
+            )?
+            check_span(
+                root,
+                at,
+                s.values.buffer_view,
+                s.values.byte_offset,
+                s.count,
+                size,
+                size,
+                component_size(c),
+            )?
+        }
+        at += 1
+    }
+    Ok(())
+}
+
+fn view_stride(root: Root, v: u32) -> Option[u64] noalloc {
+    if int.widen(v) >= list.len(root.buffer_views) {
+        return None
+    }
+    root.buffer_views[int.widen(v)].byte_stride
+}
+
+fn source(root: Root, buffers: List[Bytes], v: u32) -> View[Bytes] in buffers noalloc {
+    let w = view root.buffer_views[int.widen(v)]
+    list.slice(buffers[int.widen(w.buffer)], w.byte_offset, w.byte_offset + w.byte_length)
+}
+
+// The element bytes without gaps, after sparse substitution. check_accessors has run.
+fn gather(root: Root, buffers: List[Bytes], at: u32, size: u64) -> Result[Bytes, Error] {
+    let a = view root.accessors[int.widen(at)]
+    let mut out: Bytes = list.with_capacity(a.count * size)
+    match a.buffer_view {
+        Some(v) => {
+            let data = source(root, buffers, v)
+            let stride = option.unwrap_or(view_stride(root, v), size)
+            if stride == size {
+                list.append(
+                    mut out,
+                    list.slice(data, a.byte_offset, a.byte_offset + a.count * size),
+                )
+            } else {
+                for i in 0u64 .. a.count {
+                    let start = a.byte_offset + i * stride
+                    list.append(mut out, list.slice(data, start, start + size))
+                }
+            }
+        },
+        None => list.fill(mut out, a.count * size, 0u8),
+    }
+    if let Some(s) = a.sparse {
+        let unit = component_size(option.unwrap(component(s.indices.component_type)))
+        let indices = source(root, buffers, s.indices.buffer_view)
+        let values = source(root, buffers, s.values.buffer_view)
+        let mut least = 0u64
+        for i in 0u64 .. s.count {
+            let p = s.indices.byte_offset + i * unit
+            let target: u64 = match unit {
+                1 => int.widen(indices[p]),
+                2 => int.widen(list.word_le::[u16](indices, p)),
+                _ => int.widen(list.word_le::[u32](indices, p)),
+            }
+            if target < least || target >= a.count {
+                return Error(Invalid(Accessors, at, BadIndex))
+            }
+            least = target + 1
+            let from = s.values.byte_offset + i * size
+            list.copy_from_slice(mut out, target * size, list.slice(values, from, from + size))
+        }
+    }
+    Ok(take out)
+}
+
+type Table {
+    count: u64,
+    width: u64,
+    values: List[f32],
+}
+
+fn signed8(b: u8) -> i64 noalloc {
+    let n: i64 = int.widen(b)
+    if n > 127 {
+        n - 256
+    } else {
+        n
+    }
+}
+
+fn signed16(b: u16) -> i64 noalloc {
+    let n: i64 = int.widen(b)
+    if n > 32767 {
+        n - 65536
+    } else {
+        n
+    }
+}
+
+fn normal(n: i64, scale: f32) -> f32 noalloc {
+    let x: f32 = float.from_int(n)
+    order_max(x / scale, -1.0f32)
+}
+
+fn order_max(a: f32, b: f32) -> f32 noalloc {
+    if a < b {
+        b
+    } else {
+        a
+    }
+}
+
+// Reads an accessor of floats, or of normalized integers where `integers` allows them.
+fn floats(
+    root: Root,
+    buffers: List[Bytes],
+    at: u32,
+    wanted: String,
+    integers: List[Component],
+    mut budget: Budget,
+) -> Result[Table, Error] {
+    let a = view root.accessors[int.widen(at)]
+    let c = option.unwrap(component(a.component_type))
+    let allowed = c == F32 || (a.normalized && list.contains(integers, c))
+    if a.shape != wanted || !allowed {
+        return Error(Invalid(Accessors, at, BadType))
+    }
+    let (columns, rows) = option.unwrap(shape(a.shape))
+    let width = columns * rows
+    spend(mut budget, a.count * width * 4)?
+    let raw = gather(root, buffers, at, element_size(columns, rows, c))?
+    let mut values: List[f32] = list.with_capacity(a.count * width)
+    for i in 0u64 .. a.count * width {
+        let x: f32 = match c {
+            F32 => float.from_bits32(list.word_le(raw, i * 4)),
+            I8 => normal(signed8(raw[i]), 127.0f32),
+            U8 => normal(int.widen(raw[i]), 255.0f32),
+            I16 => normal(signed16(list.word_le(raw, i * 2)), 32767.0f32),
+            U16 => normal(int.widen(list.word_le::[u16](raw, i * 2)), 65535.0f32),
+            U32 => fail("unsigned int is never normalized"),
+        }
+        if !float.is_finite(x) {
+            return Error(Invalid(Accessors, at, BadValue))
+        }
+        list.push(mut values, x)
+    }
+    Ok(Table(count: a.count, width: width, values: take values))
+}
+
+// Reads an accessor of unsigned integers.
+fn integers(
+    root: Root,
+    buffers: List[Bytes],
+    at: u32,
+    wanted: String,
+    allowed: List[Component],
+    mut budget: Budget,
+) -> Result[List[u32], Error] {
+    let a = view root.accessors[int.widen(at)]
+    let c = option.unwrap(component(a.component_type))
+    if a.shape != wanted || a.normalized || !list.contains(allowed, c) {
+        return Error(Invalid(Accessors, at, BadType))
+    }
+    let (_, rows) = option.unwrap(shape(a.shape))
+    spend(mut budget, a.count * rows * 4)?
+    let raw = gather(root, buffers, at, rows * component_size(c))?
+    let mut out: List[u32] = list.with_capacity(a.count * rows)
+    for i in 0u64 .. a.count * rows {
+        list.push(
+            mut out,
+            match component_size(c) {
+                1 => int.widen(raw[i]),
+                2 => int.widen(list.word_le::[u16](raw, i * 2)),
+                _ => list.word_le(raw, i * 4),
+            },
+        )
+    }
+    Ok(take out)
+}
+
+fn vec2_at(v: List[f32], i: u64) -> math3d.Vec2 noalloc {
+    math3d.Vec2(x: v[i], y: v[i + 1])
+}
+
+fn vec3_at(v: List[f32], i: u64) -> math3d.Vec3 noalloc {
+    math3d.Vec3(x: v[i], y: v[i + 1], z: v[i + 2])
+}
+
+fn vec4_at(v: List[f32], i: u64) -> math3d.Vec4 noalloc {
+    math3d.Vec4(x: v[i], y: v[i + 1], z: v[i + 2], w: v[i + 3])
+}
+
+fn vec2s(t: Table) -> List[math3d.Vec2] {
+    let mut out: List[math3d.Vec2] = list.with_capacity(t.count)
+    for i in 0u64 .. t.count {
+        list.push(mut out, vec2_at(t.values, i * 2))
+    }
+    take out
+}
+
+fn vec3s(t: Table) -> List[math3d.Vec3] {
+    let mut out: List[math3d.Vec3] = list.with_capacity(t.count)
+    for i in 0u64 .. t.count {
+        list.push(mut out, vec3_at(t.values, i * 3))
+    }
+    take out
+}
+
+fn vec4s(t: Table) -> List[math3d.Vec4] {
+    let mut out: List[math3d.Vec4] = list.with_capacity(t.count)
+    for i in 0u64 .. t.count {
+        list.push(mut out, vec4_at(t.values, i * 4))
+    }
+    take out
+}

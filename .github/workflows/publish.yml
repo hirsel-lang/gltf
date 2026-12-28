@@ -1,0 +1,59 @@
+name: Publish to Hirsel registry
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 60
+    steps:
+      - name: Require main
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Publishing requires refs/heads/main." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: oidc
+        uses: hirsel-lang/.github/.github/actions/oidc-token-command@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+        with:
+          environment: release
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+        with:
+          seed: bootstrap-688238b0
+          sha256: a4923efb721d9ef6a569c99ac7fba2e10152994e987bd0373b5c72e8a4523c5e
+      - name: Configure the preview registry
+        run: |
+          XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"
+          mkdir -p "$XDG_CONFIG_HOME/hirsel"
+          cat > "$XDG_CONFIG_HOME/hirsel/config.hdata" <<'HDATA'
+          user_v1.Config(
+              routes: [
+                  Route(
+                      prefix: HostPrefix("hirsel.ai"),
+                      url: "https://pkg.hirsel.ai",
+                      release_key: "pkg.hirsel.ai/log+ee71224e+AQK3oOLh5Of7WBgCTTtOqAmo3l9ze3UvDU93B+IMUNLm",
+                      status_key: "pkg.hirsel.ai/status+a062169c+AQXYpltyNmd9BNMXU0j8/ZBVYdDsh9mL5FRNcfV+3L0d",
+                      legal_key: "rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=",
+                      quorum: Preview,
+                  ),
+              ],
+          )
+          HDATA
+          printf 'XDG_CONFIG_HOME=%s\n' "$XDG_CONFIG_HOME" >> "$GITHUB_ENV"
+      - name: Run the package tests
+        run: hirsel test . --all --frozen --rerun --test-timeout 300 -j 2
+      - name: Publish the release
+        run: |
+          hirsel publish \
+            --oidc-subject "${{ steps.oidc.outputs.subject }}" \
+            --oidc-context "${{ steps.oidc.outputs.context }}" \
+            --oidc-token-command "./${{ steps.oidc.outputs.token-command }}" \
+            --source-commit "${{ steps.oidc.outputs.source-commit }}"

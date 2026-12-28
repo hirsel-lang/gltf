@@ -1,0 +1,32 @@
+// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("hirsel.ai/anim@1", LockRow(
+            kind: Published(
+                version: "1.0.0",
+                root: "sha256:fa3eca9ce81412e182a9859a71bcfc034b037053e09246eff266947d5a74fddd",
+                source: Git(url: "https://github.com/hirsel-lang/math3d", rev: "99c909817967fbc9f361e6ec6046b4665c3d7133", dir: Some("anim")),
+            ),
+            edges: ["hirsel.ai/math3d@1"],
+        )),
+        ("hirsel.ai/gltf@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: ".",
+            ),
+            edges: ["hirsel.ai/anim@1", "hirsel.ai/math3d@1", "std@1"],
+        )),
+        ("hirsel.ai/math3d@1", LockRow(
+            kind: Published(
+                version: "1.1.2",
+                root: "sha256:b89ab64b3215149a4ab73eef2abca713811651ec2dfa543717dbcf1bcc03444b",
+                source: Git(url: "https://github.com/hirsel-lang/math3d", rev: "99c909817967fbc9f361e6ec6046b4665c3d7133"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)

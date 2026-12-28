@@ -1,0 +1,462 @@
+fn topology(mode: u32) -> Option[Topology] noalloc {
+    match mode {
+        0 => Some(Points),
+        1 => Some(Lines),
+        2 => Some(LineLoop),
+        3 => Some(LineStrip),
+        4 => Some(Triangles),
+        5 => Some(TriangleStrip),
+        6 => Some(TriangleFan),
+        _ => None,
+    }
+}
+
+fn whole(t: Topology, n: u64) -> bool noalloc {
+    match t {
+        Points => n >= 1,
+        Lines => n >= 2 && n % 2 == 0,
+        LineLoop | LineStrip => n >= 2,
+        Triangles => n >= 3 && n % 3 == 0,
+        TriangleStrip | TriangleFan => n >= 3,
+    }
+}
+
+fn attribute(
+    root: Root,
+    at: u32,
+    attributes: Map[String, u32],
+    name: String,
+    vertices: u64,
+) -> Result[Option[u32], Error] {
+    let Some(i) = map.get(attributes, name) else {
+        return Ok(None)
+    }
+    if root.accessors[index(Meshes, at, i, list.len(root.accessors))?].count != vertices {
+        return Error(Invalid(Meshes, at, BadCount))
+    }
+    Ok(Some(i))
+}
+
+fn offsets(
+    root: Root,
+    buffers: List[Bytes],
+    at: u32,
+    target: Map[String, u32],
+    name: String,
+    vertices: u64,
+    mut budget: Budget,
+) -> Result[List[math3d.Vec3], Error] {
+    match attribute(root, at, target, name, vertices)? {
+        None => Ok(list.new()),
+        Some(i) => Ok(vec3s(floats(root, buffers, i, "VEC3", [], mut budget)?)),
+    }
+}
+
+fn read_primitive(
+    root: Root,
+    buffers: List[Bytes],
+    at: u32,
+    p: WirePrimitive,
+    mut budget: Budget,
+) -> Result[Primitive, Error] {
+    let Some(kind) = topology(p.mode) else {
+        return Error(Invalid(Meshes, at, BadType))
+    }
+    let mut first: Option[u32] = None
+    for (_, i) in p.attributes {
+        first = Some(i)
+    }
+    let Some(any) = first else {
+        return Error(Invalid(Meshes, at, BadCount))
+    }
+    let n = root.accessors[index(Meshes, at, any, list.len(root.accessors))?].count
+    let unsigned: List[Component] = [U8, U16]
+    let positions = offsets(root, buffers, at, p.attributes, "POSITION", n, mut budget)?
+    let normals = offsets(root, buffers, at, p.attributes, "NORMAL", n, mut budget)?
+    let tangents = match attribute(root, at, p.attributes, "TANGENT", n)? {
+        None => list.new(),
+        Some(i) => vec4s(floats(root, buffers, i, "VEC4", [], mut budget)?),
+    }
+    let mut texcoords: List[List[math3d.Vec2]] = list.new()
+    while let Some(i) = attribute(root, at, p.attributes, "TEXCOORD_\(list.len(texcoords))", n)? {
+        list.push(mut texcoords, vec2s(floats(root, buffers, i, "VEC2", unsigned, mut budget)?))
+    }
+    let mut colors: List[List[math3d.Vec4]] = list.new()
+    while let Some(i) = attribute(root, at, p.attributes, "COLOR_\(list.len(colors))", n)? {
+        if root.accessors[int.widen(i)].shape == "VEC3" {
+            let rgb = floats(root, buffers, i, "VEC3", unsigned, mut budget)?
+            let mut set: List[math3d.Vec4] = list.with_capacity(n)
+            for c in vec3s(rgb) {
+                list.push(mut set, math3d.vec3.extend(c, 1.0f32))
+            }
+            list.push(mut colors, take set)
+        } else {
+            list.push(mut colors, vec4s(floats(root, buffers, i, "VEC4", unsigned, mut budget)?))
+        }
+    }
+    let mut influences: List[Influences] = list.new()
+    loop {
+        let set = list.len(influences)
+        let joints = attribute(root, at, p.attributes, "JOINTS_\(set)", n)?
+        let weights = attribute(root, at, p.attributes, "WEIGHTS_\(set)", n)?
+        let (Some(j), Some(w)) = (joints, weights) else {
+            if option.is_some(joints) || option.is_some(weights) {
+                return Error(Invalid(Meshes, at, BadReference))
+            }
+            break
+        }
+        let flat = integers(root, buffers, j, "VEC4", unsigned, mut budget)?
+        let mut lanes: List[Inline[u16, 4]] = list.with_capacity(n)
+        for i in 0u64 .. n {
+            let k = i * 4
+            list.push(
+                mut lanes,
+                [
+                    int.narrow(flat[k]),
+                    int.narrow(flat[k + 1]),
+                    int.narrow(flat[k + 2]),
+                    int.narrow(flat[k + 3]),
+                ],
+            )
+        }
+        let table = floats(root, buffers, w, "VEC4", unsigned, mut budget)?
+        for x in table.values {
+            if x < 0.0f32 {
+                return Error(Invalid(Meshes, at, BadValue))
+            }
+        }
+        list.push(mut influences, Influences(joints: take lanes, weights: vec4s(table)))
+    }
+    let indices = match p.indices {
+        None => None,
+        Some(i) => {
+            let a = view root.accessors[index(Meshes, at, i, list.len(root.accessors))?]
+            let list_ = integers(root, buffers, i, "SCALAR", [U8, U16, U32], mut budget)?
+            let restart: u64 = match a.component_type {
+                5121 => 0xff,
+                5123 => 0xffff,
+                _ => 0xffffffff,
+            }
+            for x in list_ {
+                if int.widen(x) >= n || int.widen(x) == restart {
+                    return Error(Invalid(Meshes, at, BadIndex))
+                }
+            }
+            Some(take list_)
+        },
+    }
+    let drawn = match indices {
+        Some(list_) => list.len(list_),
+        None => n,
+    }
+    if !whole(kind, drawn) {
+        return Error(Invalid(Meshes, at, BadCount))
+    }
+    if let Some(m) = p.material {
+        let _ = index(Meshes, at, m, list.len(root.materials))?
+    }
+    let mut targets: List[Target] = list.new()
+    for t in option.unwrap_or(clone(p.targets), list.new()) {
+        list.push(
+            mut targets,
+            Target(
+                positions: offsets(root, buffers, at, t, "POSITION", n, mut budget)?,
+                normals: offsets(root, buffers, at, t, "NORMAL", n, mut budget)?,
+                tangents: offsets(root, buffers, at, t, "TANGENT", n, mut budget)?,
+            ),
+        )
+    }
+    Ok(Primitive(
+        topology: kind,
+        vertices: int.narrow(n),
+        positions: take positions,
+        normals: take normals,
+        tangents: take tangents,
+        texcoords: take texcoords,
+        colors: take colors,
+        influences: take influences,
+        indices: take indices,
+        material: p.material,
+        targets: take targets,
+    ))
+}
+
+fn target_count(p: WirePrimitive) -> u64 noalloc {
+    match p.targets {
+        Some(targets) => list.len(targets),
+        None => 0,
+    }
+}
+
+fn read_meshes(root: Root, buffers: List[Bytes], mut budget: Budget) -> Result[List[Mesh], Error] {
+    let mut out: List[Mesh] = list.with_capacity(list.len(root.meshes))
+    let mut at = 0u32
+    for m in root.meshes {
+        if list.is_empty(m.primitives) {
+            return Error(Invalid(Meshes, at, BadCount))
+        }
+        let targets = target_count(m.primitives[0])
+        let mut primitives: List[Primitive] = list.with_capacity(list.len(m.primitives))
+        for p in m.primitives {
+            if target_count(p) != targets {
+                return Error(Invalid(Meshes, at, BadCount))
+            }
+            list.push(mut primitives, read_primitive(root, buffers, at, p, mut budget)?)
+        }
+        let mut weights = option.unwrap_or(clone(m.weights), list.new())
+        if list.is_empty(weights) {
+            list.fill(mut weights, targets, 0.0f32)
+        }
+        if list.len(weights) != targets {
+            return Error(Invalid(Meshes, at, BadCount))
+        }
+        for w in weights {
+            if !float.is_finite(w) {
+                return Error(Invalid(Meshes, at, BadValue))
+            }
+        }
+        list.push(
+            mut out,
+            Mesh(name: clone(m.name), primitives: take primitives, weights: take weights),
+        )
+        at += 1
+    }
+    Ok(take out)
+}
+
+// The transform of an affine matrix without shear, whose fourth row is 0, 0, 0, 1.
+fn decompose(m: Inline[f32, 16]) -> Option[math3d.Transform] {
+    if !affine(m[3], m[7], m[11], m[15]) {
+        return None
+    }
+    let x = math3d.vec3.new(m[0], m[1], m[2])
+    let y = math3d.vec3.new(m[4], m[5], m[6])
+    let z = math3d.vec3.new(m[8], m[9], m[10])
+    let mut sx = math3d.vec3.length(x)
+    let sy = math3d.vec3.length(y)
+    let sz = math3d.vec3.length(z)
+    if !(sx > 0.0f32 && sy > 0.0f32 && sz > 0.0f32) {
+        return None
+    }
+    if math3d.vec3.dot(math3d.vec3.cross(x, y), z) < 0.0f32 {
+        sx = -sx
+    }
+    let a = math3d.vec3.scale(x, 1.0f32 / sx)
+    let b = math3d.vec3.scale(y, 1.0f32 / sy)
+    let c = math3d.vec3.scale(z, 1.0f32 / sz)
+    let skew = 0.001f32
+    if float.abs(math3d.vec3.dot(a, b)) > skew
+        || float.abs(math3d.vec3.dot(b, c)) > skew
+        || float.abs(math3d.vec3.dot(a, c)) > skew {
+        return None
+    }
+    let trace = a.x + b.y + c.z
+    let q = if trace > 0.0f32 {
+        math3d.quat.new(b.z - c.y, c.x - a.z, a.y - b.x, 1.0f32 + trace)
+    } else if a.x >= b.y && a.x >= c.z {
+        math3d.quat.new(1.0f32 + a.x - b.y - c.z, a.y + b.x, a.z + c.x, b.z - c.y)
+    } else if b.y >= c.z {
+        math3d.quat.new(a.y + b.x, 1.0f32 - a.x + b.y - c.z, b.z + c.y, c.x - a.z)
+    } else {
+        math3d.quat.new(a.z + c.x, b.z + c.y, 1.0f32 - a.x - b.y + c.z, a.y - b.x)
+    }
+    math3d
+        .transform
+        .normalized(math3d.Transform(
+        translation: math3d.vec3.new(m[12], m[13], m[14]),
+        rotation: q,
+        scale: math3d.vec3.new(sx, sy, sz),
+    ))
+}
+
+fn affine(x: f32, y: f32, z: f32, w: f32) -> bool noalloc {
+    float.eq(x, 0.0f32) && float.eq(y, 0.0f32) && float.eq(z, 0.0f32) && float.eq(w, 1.0f32)
+}
+
+fn node_transform(n: WireNode) -> Option[math3d.Transform] {
+    if let Some(m) = n.matrix {
+        if option.is_some(n.translation) || option.is_some(n.rotation) || option.is_some(n.scale) {
+            return None
+        }
+        return decompose(m)
+    }
+    let mut t = math3d.transform.identity()
+    if let Some(v) = n.translation {
+        t.translation = math3d.vec3.new(v[0], v[1], v[2])
+    }
+    if let Some(v) = n.rotation {
+        t.rotation = math3d.quat.new(v[0], v[1], v[2], v[3])
+    }
+    if let Some(v) = n.scale {
+        t.scale = math3d.vec3.new(v[0], v[1], v[2])
+    }
+    math3d.transform.normalized(t)
+}
+
+fn read_nodes(root: Root) -> Result[List[Node], Error] {
+    let count = list.len(root.nodes)
+    let mut parents: List[Option[u32]] = list.with_capacity(count)
+    list.fill(mut parents, count, None)
+    let mut at = 0u32
+    for n in root.nodes {
+        for c in option.unwrap_or(clone(n.children), list.new()) {
+            let i = index(Nodes, at, c, count)?
+            if option.is_some(parents[i]) {
+                return Error(Invalid(Nodes, c, BadHierarchy))
+            }
+            parents[i] = Some(at)
+        }
+        at += 1
+    }
+    // With one parent each, every node outside a cycle is reached from a root.
+    let mut stack: List[u32] = list.new()
+    let mut reached: List[bool] = list.with_capacity(count)
+    list.fill(mut reached, count, false)
+    for i in 0u64 .. count {
+        if option.is_none(parents[i]) {
+            list.push(mut stack, int.narrow(i))
+        }
+    }
+    while let Some(i) = list.pop(mut stack) {
+        reached[int.widen(i)] = true
+        if let Some(children) = root.nodes[int.widen(i)].children {
+            list.append(mut stack, children)
+        }
+    }
+    let mut out: List[Node] = list.with_capacity(count)
+    at = 0
+    for n in root.nodes {
+        let i: u64 = int.widen(at)
+        if !reached[i] {
+            return Error(Invalid(Nodes, at, BadHierarchy))
+        }
+        let Some(transform) = node_transform(n) else {
+            return Error(Invalid(Nodes, at, BadTransform))
+        }
+        if let Some(m) = n.mesh {
+            let _ = index(Nodes, at, m, list.len(root.meshes))?
+        }
+        if let Some(s) = n.skin {
+            let _ = index(Nodes, at, s, list.len(root.skins))?
+            if option.is_none(n.mesh) {
+                return Error(Invalid(Nodes, at, BadReference))
+            }
+        }
+        list.push(
+            mut out,
+            Node(
+                name: clone(n.name),
+                parent: parents[i],
+                transform: transform,
+                mesh: n.mesh,
+                skin: n.skin,
+            ),
+        )
+        at += 1
+    }
+    Ok(take out)
+}
+
+fn read_scenes(root: Root, nodes: List[Node]) -> Result[(Option[u32], List[List[u32]]), Error] {
+    let mut out: List[List[u32]] = list.with_capacity(list.len(root.scenes))
+    let mut at = 0u32
+    for s in root.scenes {
+        let mut sorted = option.unwrap_or(clone(s.nodes), list.new())
+        list.sort_ordered(mut sorted)
+        for i in 0u64 .. list.len(sorted) {
+            let n = index(Scenes, at, sorted[i], list.len(nodes))?
+            if option.is_some(nodes[n].parent) {
+                return Error(Invalid(Scenes, at, BadHierarchy))
+            }
+            if i > 0 && sorted[i] == sorted[i - 1] {
+                return Error(Invalid(Scenes, at, Duplicate))
+            }
+        }
+        list.push(mut out, option.unwrap_or(clone(s.nodes), list.new()))
+        at += 1
+    }
+    if let Some(s) = root.scene {
+        let _ = index(Scenes, s, s, list.len(root.scenes))?
+    }
+    Ok((root.scene, take out))
+}
+
+fn read_skins(root: Root, buffers: List[Bytes], mut budget: Budget) -> Result[List[Skin], Error] {
+    let mut out: List[Skin] = list.with_capacity(list.len(root.skins))
+    let mut at = 0u32
+    for s in root.skins {
+        let n = list.len(s.joints)
+        if n == 0 || n > 65536 {
+            return Error(Invalid(Skins, at, BadCount))
+        }
+        let mut sorted = clone(s.joints)
+        list.sort_ordered(mut sorted)
+        for i in 0u64 .. n {
+            let _ = index(Skins, at, sorted[i], list.len(root.nodes))?
+            if i > 0 && sorted[i] == sorted[i - 1] {
+                return Error(Invalid(Skins, at, Duplicate))
+            }
+        }
+        let mut inverse_bind: List[math3d.Mat4] = list.with_capacity(n)
+        match s.inverse_bind_matrices {
+            None => list.fill(mut inverse_bind, n, math3d.mat4.identity()),
+            Some(i) => {
+                let _ = index(Skins, at, i, list.len(root.accessors))?
+                let t = floats(root, buffers, i, "MAT4", [], mut budget)?
+                if t.count < n {
+                    return Error(Invalid(Skins, at, BadCount))
+                }
+                for k in 0u64 .. n {
+                    let m = k * 16
+                    let v = view t.values
+                    if !affine(v[m + 3], v[m + 7], v[m + 11], v[m + 15]) {
+                        return Error(Invalid(Skins, at, BadTransform))
+                    }
+                    list.push(
+                        mut inverse_bind,
+                        math3d.mat4.from_cols(
+                            vec4_at(t.values, m),
+                            vec4_at(t.values, m + 4),
+                            vec4_at(t.values, m + 8),
+                            vec4_at(t.values, m + 12),
+                        ),
+                    )
+                }
+            },
+        }
+        list.push(
+            mut out,
+            Skin(name: clone(s.name), joints: clone(s.joints), inverse_bind: take inverse_bind),
+        )
+        at += 1
+    }
+    Ok(take out)
+}
+
+fn check_skinning(nodes: List[Node], meshes: List[Mesh], skins: List[Skin]) -> Result[(), Error] {
+    // The fewest joints of any skin that a mesh is drawn with.
+    let mut fewest: List[u64] = list.with_capacity(list.len(meshes))
+    list.fill(mut fewest, list.len(meshes), 65536u64)
+    for n in nodes {
+        if let (Some(m), Some(s)) = (n.mesh, n.skin) {
+            let joints = list.len(skins[int.widen(s)].joints)
+            fewest[int.widen(m)] = order.min(fewest[int.widen(m)], joints)
+        }
+    }
+    let mut at = 0u32
+    for m in meshes {
+        for p in m.primitives {
+            for set in p.influences {
+                for lanes in set.joints {
+                    for k in 0u64 .. 4 {
+                        if int.widen(lanes[k]) >= fewest[int.widen(at)] {
+                            return Error(Invalid(Meshes, at, BadIndex))
+                        }
+                    }
+                }
+            }
+        }
+        at += 1
+    }
+    Ok(())
+}

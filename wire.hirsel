@@ -1,0 +1,206 @@
+type WireRoot: codec {
+    asset: WireAsset,
+    extensions_required: Option[List[String]],
+    scene: Option[u32],
+    scenes: Option[List[WireScene]],
+    nodes: Option[List[WireNode]],
+    meshes: Option[List[WireMesh]],
+    accessors: Option[List[WireAccessor]],
+    buffer_views: Option[List[WireView]],
+    buffers: Option[List[WireBuffer]],
+    skins: Option[List[WireSkin]],
+    animations: Option[List[WireAnimation]],
+    materials: Option[List[WireMaterial]],
+    textures: Option[List[WireTexture]],
+    images: Option[List[WireImage]],
+}
+
+type Root {
+    asset: WireAsset,
+    scene: Option[u32],
+    extensions_required: List[String],
+    scenes: List[WireScene],
+    nodes: List[WireNode],
+    meshes: List[WireMesh],
+    accessors: List[WireAccessor],
+    buffer_views: List[WireView],
+    buffers: List[WireBuffer],
+    skins: List[WireSkin],
+    animations: List[WireAnimation],
+    materials: List[WireMaterial],
+    textures: List[WireTexture],
+    images: List[WireImage],
+}
+
+fn filled(take w: WireRoot) -> Root {
+    let WireRoot(
+        asset: take asset,
+        scene: scene,
+        extensions_required: take extensions_required,
+        scenes: take scenes,
+        nodes: take nodes,
+        meshes: take meshes,
+        accessors: take accessors,
+        buffer_views: take buffer_views,
+        buffers: take buffers,
+        skins: take skins,
+        animations: take animations,
+        materials: take materials,
+        textures: take textures,
+        images: take images,
+    ) = take w
+    Root(
+        asset: take asset,
+        scene: scene,
+        extensions_required: option.unwrap_or(take extensions_required, list.new()),
+        scenes: option.unwrap_or(take scenes, list.new()),
+        nodes: option.unwrap_or(take nodes, list.new()),
+        meshes: option.unwrap_or(take meshes, list.new()),
+        accessors: option.unwrap_or(take accessors, list.new()),
+        buffer_views: option.unwrap_or(take buffer_views, list.new()),
+        buffers: option.unwrap_or(take buffers, list.new()),
+        skins: option.unwrap_or(take skins, list.new()),
+        animations: option.unwrap_or(take animations, list.new()),
+        materials: option.unwrap_or(take materials, list.new()),
+        textures: option.unwrap_or(take textures, list.new()),
+        images: option.unwrap_or(take images, list.new()),
+    )
+}
+
+type WireAsset: codec {
+    version: String,
+    min_version: Option[String],
+}
+
+type WireScene: codec {
+    nodes: Option[List[u32]],
+}
+
+type WireNode: codec {
+    name: Option[String],
+    children: Option[List[u32]],
+    mesh: Option[u32],
+    skin: Option[u32],
+    matrix: Option[Inline[f32, 16]],
+    translation: Option[Inline[f32, 3]],
+    rotation: Option[Inline[f32, 4]],
+    scale: Option[Inline[f32, 3]],
+}
+
+type WireMesh: codec {
+    name: Option[String],
+    primitives: List[WirePrimitive],
+    weights: Option[List[f32]],
+}
+
+type WirePrimitive: codec {
+    attributes: Map[String, u32],
+    indices: Option[u32],
+    material: Option[u32],
+    mode: u32 = 4,
+    targets: Option[List[Map[String, u32]]],
+}
+
+type WireAccessor: codec {
+    buffer_view: Option[u32],
+    byte_offset: u64 = 0,
+    component_type: u32,
+    normalized: bool = false,
+    count: u64,
+    @wire("type") shape: String,
+    sparse: Option[WireSparse],
+}
+
+type WireSparse: codec {
+    count: u64,
+    indices: WireSparseIndices,
+    values: WireSparseValues,
+}
+
+type WireSparseIndices: codec {
+    buffer_view: u32,
+    byte_offset: u64 = 0,
+    component_type: u32,
+}
+
+type WireSparseValues: codec {
+    buffer_view: u32,
+    byte_offset: u64 = 0,
+}
+
+type WireView: codec {
+    buffer: u32,
+    byte_offset: u64 = 0,
+    byte_length: u64,
+    byte_stride: Option[u64],
+}
+
+type WireBuffer: codec {
+    uri: Option[String],
+    byte_length: u64,
+}
+
+type WireSkin: codec {
+    name: Option[String],
+    inverse_bind_matrices: Option[u32],
+    joints: List[u32],
+}
+
+type WireAnimation: codec {
+    name: Option[String],
+    channels: List[WireChannel],
+    samplers: List[WireSampler],
+}
+
+type WireChannel: codec {
+    sampler: u32,
+    target: WireChannelTarget,
+}
+
+type WireChannelTarget: codec {
+    node: Option[u32],
+    path: String,
+}
+
+type WireSampler: codec {
+    input: u32,
+    interpolation: String = "LINEAR",
+    output: u32,
+}
+
+type WireTextureInfo: codec {
+    index: u32,
+    tex_coord: u32 = 0,
+    scale: f32 = 1.0,
+    strength: f32 = 1.0,
+}
+
+type WirePbr: codec {
+    base_color_factor: Option[Inline[f32, 4]],
+    base_color_texture: Option[WireTextureInfo],
+    metallic_factor: f32 = 1.0,
+    roughness_factor: f32 = 1.0,
+    metallic_roughness_texture: Option[WireTextureInfo],
+}
+
+type WireMaterial: codec {
+    name: Option[String],
+    pbr_metallic_roughness: Option[WirePbr],
+    normal_texture: Option[WireTextureInfo],
+    occlusion_texture: Option[WireTextureInfo],
+    emissive_texture: Option[WireTextureInfo],
+    emissive_factor: Option[Inline[f32, 3]],
+    alpha_mode: String = "OPAQUE",
+    alpha_cutoff: f32 = 0.5,
+    double_sided: bool = false,
+}
+
+type WireTexture: codec {
+    source: Option[u32],
+}
+
+type WireImage: codec {
+    name: Option[String],
+    uri: Option[String],
+    buffer_view: Option[u32],
+}

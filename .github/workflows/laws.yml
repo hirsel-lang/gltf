@@ -1,0 +1,57 @@
+name: Package laws
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  schedule:
+    - cron: '35 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+    with:
+      seed: bootstrap-688238b0
+      seed-sha256: a4923efb721d9ef6a569c99ac7fba2e10152994e987bd0373b5c72e8a4523c5e
+      paths: |
+        .
+      tests: |
+        .
+      floors: '{".": 10}'
+      required: |-
+        hirsel.ai/gltf@1/gltf/samples_hold_the_values_in_their_files
+        hirsel.ai/gltf@1/gltf/small_integers_are_strided_and_normalized
+        hirsel.ai/gltf@1/gltf/node_matrices_become_the_same_transform
+        hirsel.ai/gltf@1/gltf/a_skinned_sample_bends_at_its_joint
+        hirsel.ai/gltf@1/gltf/clips_interpolate_as_each_channel_says
+        hirsel.ai/gltf@1/gltf/malformed_objects_are_refused_where_they_are
+        hirsel.ai/gltf@1/gltf/malformed_files_and_unsupported_features_are_refused
+        hirsel.ai/gltf@1/gltf/oversized_files_are_refused_before_they_are_built
+        hirsel.ai/gltf@1/gltf/damaged_files_are_refused_or_safe_to_use
+        hirsel.ai/gltf@1/gltf/document_hashes_depend_only_on_the_content
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+        with:
+          seed: bootstrap-688238b0
+          sha256: 092b7049e93715e83b4b8f81849da30c58d088b81d4d105b57af1856b2661eb3
+      - id: store
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+      - name: Run the laws on Apple silicon
+        env:
+          STORE: ${{ steps.store.outputs.path }}
+        run: hirsel test . --all --frozen --package-store "$STORE" --test-timeout 300 -j 2
