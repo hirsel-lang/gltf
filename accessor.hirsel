@@ -296,93 +296,166 @@ fn float_at(data: Bytes, at: u64, mut seen: u32) -> f32 noalloc {
 // The normalized integer that is lane `k` of `element`.
 fn normal_at(element: Bytes, k: u64, c: Component) -> f32 noalloc {
     match c {
-        U8 => float.from_int(element[k]) / 255.0f32,
-        U16 => float.from_int(list.word_le::[u16](element, k * 2)) / 65535.0f32,
+        U8 => unorm8(element, k),
+        U16 => unorm16(element, k),
         I8 => normal(signed8(element[k]), 127.0f32),
         I16 => normal(signed16(list.word_le(element, k * 2)), 32767.0f32),
         U32 | F32 => fail("only small integers are normalized"),
     }
 }
 
-fn vec2s(e: Elements) -> Option[List[math3d.Vec2]] {
-    let mut out: List[math3d.Vec2] = list.with_capacity(e.count)
-    let mut seen = 0u32
+fn unorm8(b: Bytes, k: u64) -> f32 noalloc {
+    float.from_int(b[k]) / 255.0f32
+}
+
+fn unorm16(b: Bytes, k: u64) -> f32 noalloc {
+    float.from_int(list.word_le::[u16](b, k * 2)) / 65535.0f32
+}
+
+// One item from the `size` bytes of each element.
+fn rows[T](e: Elements, size: u64, make: scoped fn(Bytes) -> T) -> List[T] {
+    let mut out: List[T] = list.with_capacity(e.count)
     let mut at = e.start
-    if e.component == F32 {
-        for _ in 0u64 .. e.count {
-            let element = list.slice(e.data, at, at + 8)
-            let x = float_at(element, 0, mut seen)
-            let y = float_at(element, 4, mut seen)
-            at += e.stride
-            list.push(mut out, math3d.Vec2(x: x, y: y))
-        }
-    } else {
-        let size = 2 * component_size(e.component)
-        for _ in 0u64 .. e.count {
-            let element = list.slice(e.data, at, at + size)
-            let x = normal_at(element, 0, e.component)
-            let y = normal_at(element, 1, e.component)
-            at += e.stride
-            list.push(mut out, math3d.Vec2(x: x, y: y))
-        }
+    for _ in 0u64 .. e.count {
+        list.push(mut out, make(list.slice(e.data, at, at + size)))
+        at += e.stride
     }
-    finite(take out, seen)
+    take out
+}
+
+fn vec2s(e: Elements) -> Option[List[math3d.Vec2]] {
+    match e.component {
+        F32 => {
+            let mut out: List[math3d.Vec2] = list.with_capacity(e.count)
+            let mut seen = 0u32
+            let mut at = e.start
+            for _ in 0u64 .. e.count {
+                let element = list.slice(e.data, at, at + 8)
+                let x = float_at(element, 0, mut seen)
+                let y = float_at(element, 4, mut seen)
+                at += e.stride
+                list.push(mut out, math3d.Vec2(x: x, y: y))
+            }
+            finite(take out, seen)
+        },
+        U8 => Some(rows(
+            e,
+            2,
+            fn(b: Bytes) -> math3d.Vec2 {
+                math3d.Vec2(x: unorm8(b, 0), y: unorm8(b, 1))
+            },
+        )),
+        U16 => Some(rows(
+            e,
+            4,
+            fn(b: Bytes) -> math3d.Vec2 {
+                math3d.Vec2(x: unorm16(b, 0), y: unorm16(b, 1))
+            },
+        )),
+        I8
+            | I16
+            | U32 => Some(rows(
+            e,
+            2 * component_size(e.component),
+            fn(b: Bytes) -> math3d.Vec2 {
+                math3d.Vec2(x: normal_at(b, 0, e.component), y: normal_at(b, 1, e.component))
+            },
+        )),
+    }
 }
 
 fn vec3s(e: Elements) -> Option[List[math3d.Vec3]] {
-    let mut out: List[math3d.Vec3] = list.with_capacity(e.count)
-    let mut seen = 0u32
-    let mut at = e.start
-    if e.component == F32 {
-        for _ in 0u64 .. e.count {
-            let element = list.slice(e.data, at, at + 12)
-            let x = float_at(element, 0, mut seen)
-            let y = float_at(element, 4, mut seen)
-            let z = float_at(element, 8, mut seen)
-            at += e.stride
-            list.push(mut out, math3d.Vec3(x: x, y: y, z: z))
-        }
-    } else {
-        let size = 3 * component_size(e.component)
-        for _ in 0u64 .. e.count {
-            let element = list.slice(e.data, at, at + size)
-            let x = normal_at(element, 0, e.component)
-            let y = normal_at(element, 1, e.component)
-            let z = normal_at(element, 2, e.component)
-            at += e.stride
-            list.push(mut out, math3d.Vec3(x: x, y: y, z: z))
-        }
+    match e.component {
+        F32 => {
+            let mut out: List[math3d.Vec3] = list.with_capacity(e.count)
+            let mut seen = 0u32
+            let mut at = e.start
+            for _ in 0u64 .. e.count {
+                let element = list.slice(e.data, at, at + 12)
+                let x = float_at(element, 0, mut seen)
+                let y = float_at(element, 4, mut seen)
+                let z = float_at(element, 8, mut seen)
+                at += e.stride
+                list.push(mut out, math3d.Vec3(x: x, y: y, z: z))
+            }
+            finite(take out, seen)
+        },
+        U8 => Some(rows(
+            e,
+            3,
+            fn(b: Bytes) -> math3d.Vec3 {
+                math3d.Vec3(x: unorm8(b, 0), y: unorm8(b, 1), z: unorm8(b, 2))
+            },
+        )),
+        U16 => Some(rows(
+            e,
+            6,
+            fn(b: Bytes) -> math3d.Vec3 {
+                math3d.Vec3(x: unorm16(b, 0), y: unorm16(b, 1), z: unorm16(b, 2))
+            },
+        )),
+        I8
+            | I16
+            | U32 => Some(rows(
+            e,
+            3 * component_size(e.component),
+            fn(b: Bytes) -> math3d.Vec3 {
+                math3d.Vec3(
+                    x: normal_at(b, 0, e.component),
+                    y: normal_at(b, 1, e.component),
+                    z: normal_at(b, 2, e.component),
+                )
+            },
+        )),
     }
-    finite(take out, seen)
 }
 
 fn vec4s(e: Elements) -> Option[List[math3d.Vec4]] {
-    let mut out: List[math3d.Vec4] = list.with_capacity(e.count)
-    let mut seen = 0u32
-    let mut at = e.start
-    if e.component == F32 {
-        for _ in 0u64 .. e.count {
-            let element = list.slice(e.data, at, at + 16)
-            let x = float_at(element, 0, mut seen)
-            let y = float_at(element, 4, mut seen)
-            let z = float_at(element, 8, mut seen)
-            let w = float_at(element, 12, mut seen)
-            at += e.stride
-            list.push(mut out, math3d.Vec4(x: x, y: y, z: z, w: w))
-        }
-    } else {
-        let size = 4 * component_size(e.component)
-        for _ in 0u64 .. e.count {
-            let element = list.slice(e.data, at, at + size)
-            let x = normal_at(element, 0, e.component)
-            let y = normal_at(element, 1, e.component)
-            let z = normal_at(element, 2, e.component)
-            let w = normal_at(element, 3, e.component)
-            at += e.stride
-            list.push(mut out, math3d.Vec4(x: x, y: y, z: z, w: w))
-        }
+    match e.component {
+        F32 => {
+            let mut out: List[math3d.Vec4] = list.with_capacity(e.count)
+            let mut seen = 0u32
+            let mut at = e.start
+            for _ in 0u64 .. e.count {
+                let element = list.slice(e.data, at, at + 16)
+                let x = float_at(element, 0, mut seen)
+                let y = float_at(element, 4, mut seen)
+                let z = float_at(element, 8, mut seen)
+                let w = float_at(element, 12, mut seen)
+                at += e.stride
+                list.push(mut out, math3d.Vec4(x: x, y: y, z: z, w: w))
+            }
+            finite(take out, seen)
+        },
+        U8 => Some(rows(
+            e,
+            4,
+            fn(b: Bytes) -> math3d.Vec4 {
+                math3d.Vec4(x: unorm8(b, 0), y: unorm8(b, 1), z: unorm8(b, 2), w: unorm8(b, 3))
+            },
+        )),
+        U16 => Some(rows(
+            e,
+            8,
+            fn(b: Bytes) -> math3d.Vec4 {
+                math3d.Vec4(x: unorm16(b, 0), y: unorm16(b, 1), z: unorm16(b, 2), w: unorm16(b, 3))
+            },
+        )),
+        I8
+            | I16
+            | U32 => Some(rows(
+            e,
+            4 * component_size(e.component),
+            fn(b: Bytes) -> math3d.Vec4 {
+                math3d.Vec4(
+                    x: normal_at(b, 0, e.component),
+                    y: normal_at(b, 1, e.component),
+                    z: normal_at(b, 2, e.component),
+                    w: normal_at(b, 3, e.component),
+                )
+            },
+        )),
     }
-    finite(take out, seen)
 }
 
 // Every lane in order.
@@ -479,21 +552,23 @@ fn scalars(e: Elements) -> List[u32] {
 }
 
 fn quads(e: Elements) -> List[Inline[u16, 4]] {
-    let mut out: List[Inline[u16, 4]] = list.with_capacity(e.count)
-    let unit = component_size(e.component)
-    for i in 0u64 .. e.count {
-        let at = e.start + i * e.stride
-        list.push(
-            mut out,
-            [
-                int.truncate(integer_at(e.data, at, e.component)),
-                int.truncate(integer_at(e.data, at + unit, e.component)),
-                int.truncate(integer_at(e.data, at + unit * 2, e.component)),
-                int.truncate(integer_at(e.data, at + unit * 3, e.component)),
-            ],
-        )
+    match e.component {
+        U8 => rows(
+            e,
+            4,
+            fn(b: Bytes) -> Inline[u16, 4] {
+                [int.widen(b[0]), int.widen(b[1]), int.widen(b[2]), int.widen(b[3])]
+            },
+        ),
+        U16 => rows(
+            e,
+            8,
+            fn(b: Bytes) -> Inline[u16, 4] {
+                [list.word_le(b, 0), list.word_le(b, 2), list.word_le(b, 4), list.word_le(b, 6)]
+            },
+        ),
+        I8 | I16 | U32 | F32 => fail("only bytes and shorts index joints"),
     }
-    take out
 }
 
 // Reads an accessor of unsigned integers with `scalars` or `quads`.
