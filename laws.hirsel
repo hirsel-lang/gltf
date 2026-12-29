@@ -5,7 +5,7 @@ fn bin(name: String) -> List[Resource] {
 }
 
 fn sample(data: FrozenBytes) -> Document {
-    result.unwrap(decode(bytebuf.as_bytes(data), [], ROOMY))
+    result.unwrap(decode(decoder(ROOMY), bytebuf.as_bytes(data), []))
 }
 
 fn near(a: f32, b: f32) -> bool {
@@ -68,7 +68,7 @@ fn edited(text: String, from: String, to: String) -> String {
 }
 
 fn read(text: String) -> Result[Document, Error] {
-    decode(string.as_bytes(text), bin("b.bin"), ROOMY)
+    decode(decoder(ROOMY), string.as_bytes(text), bin("b.bin"))
 }
 
 fn scene_with(from: String, to: String) -> Document {
@@ -77,7 +77,8 @@ fn scene_with(from: String, to: String) -> Document {
 
 @test
 fn samples_hold_the_values_in_their_files() {
-    let triangle = result.unwrap(decode(bytebuf.as_bytes(TRIANGLE), bin("Triangle.bin"), ROOMY))
+    let triangle = result
+        .unwrap(decode(decoder(ROOMY), bytebuf.as_bytes(TRIANGLE), bin("Triangle.bin")))
     let t = view triangle.meshes[0].primitives[0]
     assert(t.topology == Triangles && t.vertices == 3)
     assert(option.unwrap(clone(t.indices)) == [0, 1, 2])
@@ -447,14 +448,16 @@ fn malformed_objects_are_refused_where_they_are() -> Result[(), String] {
             ) => return Error("other refusal of \(f.to)"),
         }
     }
-    let mut resources = bin("b.bin")
-    // The first coordinate becomes an infinity.
-    resources[0].data[10] = 0x80
-    resources[0].data[11] = 0x7f
-    let Error(
-        Invalid(Accessors, 1, BadValue),
-    ) = decode(string.as_bytes(SCENE), resources, ROOMY) else {
-        return Error("accepted an infinite coordinate")
+    // Each coordinate in turn becomes an infinity.
+    for i in 0u64 .. 9 {
+        let mut resources = bin("b.bin")
+        resources[0].data[8 + i * 4 + 2] = 0x80
+        resources[0].data[8 + i * 4 + 3] = 0x7f
+        let Error(
+            Invalid(Accessors, 1, BadValue),
+        ) = decode(decoder(ROOMY), string.as_bytes(SCENE), resources) else {
+            return Error("accepted infinite coordinate \(i)")
+        }
     }
     Ok(())
 }
@@ -462,35 +465,43 @@ fn malformed_objects_are_refused_where_they_are() -> Result[(), String] {
 @test
 fn malformed_files_and_unsupported_features_are_refused() {
     let good = glb("{\"asset\":{\"version\":\"2.0\"}}", b"\x01\x02")
-    result.unwrap(decode(good, [], ROOMY))
-    let Error(BadContainer(TruncatedHeader)) = decode(list.slice(good, 0, 11), [], ROOMY) else {
+    result.unwrap(decode(decoder(ROOMY), good, []))
+    let Error(
+        BadContainer(TruncatedHeader),
+    ) = decode(decoder(ROOMY), list.slice(good, 0, 11), []) else {
         fail("short header")
     }
-    let Error(BadContainer(WrongLength)) = decode(list.slice(good, 0, 40), [], ROOMY) else {
+    let Error(
+        BadContainer(WrongLength),
+    ) = decode(decoder(ROOMY), list.slice(good, 0, 40), []) else {
         fail("short file")
     }
     let mut old = clone(good)
     old[4] = 1
-    let Error(UnsupportedVersion(_)) = decode(old, [], ROOMY) else {
+    let Error(UnsupportedVersion(_)) = decode(decoder(ROOMY), old, []) else {
         fail("GLB 1")
     }
     let mut long = clone(good)
     long[12] = 0xf0
-    let Error(BadContainer(BadChunk)) = decode(long, [], ROOMY) else {
+    let Error(BadContainer(BadChunk)) = decode(decoder(ROOMY), long, []) else {
         fail("a chunk past the end")
     }
     let mut other = clone(good)
     other[16] = b'X'
-    let Error(BadContainer(MissingJson)) = decode(other, [], ROOMY) else {
+    let Error(BadContainer(MissingJson)) = decode(decoder(ROOMY), other, []) else {
         fail("no JSON chunk")
     }
-    let Error(BadContainer(MissingJson)) = decode(b"glTF\x02\0\0\0\x0c\0\0\0", [], ROOMY) else {
+    let Error(
+        BadContainer(MissingJson),
+    ) = decode(decoder(ROOMY), b"glTF\x02\0\0\0\x0c\0\0\0", []) else {
         fail("no chunks")
     }
-    let Error(BadContainer(InvalidUtf8)) = decode(b"{\"asset\":\"\xff\"}", [], ROOMY) else {
+    let Error(
+        BadContainer(InvalidUtf8),
+    ) = decode(decoder(ROOMY), b"{\"asset\":\"\xff\"}", []) else {
         fail("bad UTF-8")
     }
-    let Error(BadJson(_)) = decode(b"{\"asset\":{\"version\":\"2.0\"}", [], ROOMY) else {
+    let Error(BadJson(_)) = decode(decoder(ROOMY), b"{\"asset\":{\"version\":\"2.0\"}", []) else {
         fail("unclosed JSON")
     }
     let Error(BadJson(_)) = read(edited(SCENE, "\"count\":3", "\"count\":-3")) else {
@@ -498,7 +509,7 @@ fn malformed_files_and_unsupported_features_are_refused() {
     }
     let Error(
         UnsupportedVersion(version),
-    ) = decode(b"{\"asset\":{\"version\":\"1.0\"}}", [], ROOMY) else {
+    ) = decode(decoder(ROOMY), b"{\"asset\":{\"version\":\"1.0\"}}", []) else {
         fail("glTF 1")
     }
     assert(version == "1.0")
@@ -507,11 +518,11 @@ fn malformed_files_and_unsupported_features_are_refused() {
         fail("a required extension")
     }
     assert(extension == "KHR_mesh_quantization")
-    let Error(MissingResource(uri)) = decode(string.as_bytes(SCENE), [], ROOMY) else {
+    let Error(MissingResource(uri)) = decode(decoder(ROOMY), string.as_bytes(SCENE), []) else {
         fail("a missing buffer")
     }
     assert(uri == "b.bin")
-    assert(result.unwrap(external(string.as_bytes(SCENE), ROOMY)) == ["b.bin"])
+    assert(result.unwrap(external(decoder(ROOMY), string.as_bytes(SCENE))) == ["b.bin"])
 }
 
 fn sized(input: u64, json: u64, decoded: u64) -> Limits {
@@ -524,11 +535,15 @@ fn oversized_files_are_refused_before_they_are_built() {
     let data = bytebuf.as_bytes(TRIANGLE)
     let size = list.len(data)
     let resources = bin("Triangle.bin")
-    result.unwrap(decode(data, resources, sized(size, 4194304, 92)))
-    let Error(TooLarge(DecodedBytes)) = decode(data, resources, sized(size, 4194304, 91)) else {
+    result.unwrap(decode(decoder(sized(size, 4194304, 92)), data, resources))
+    let Error(
+        TooLarge(DecodedBytes),
+    ) = decode(decoder(sized(size, 4194304, 91)), data, resources) else {
         fail("ignored decoded_bytes")
     }
-    let Error(TooLarge(InputBytes)) = decode(data, resources, sized(size - 1, 4194304, 92)) else {
+    let Error(
+        TooLarge(InputBytes),
+    ) = decode(decoder(sized(size - 1, 4194304, 92)), data, resources) else {
         fail("ignored input_bytes")
     }
     let points = "\"bufferView\":1,\"componentType\":5126,\"count\":3"
@@ -544,21 +559,21 @@ fn oversized_files_are_refused_before_they_are_built() {
     string.push(mut wide, "]}")
     let Error(
         TooLarge(JsonMemory),
-    ) = decode(string.as_bytes(wide), [], sized(65536, 65536, 0)) else {
+    ) = decode(decoder(sized(65536, 65536, 0)), string.as_bytes(wide), []) else {
         fail("ignored json_memory")
     }
     let mut deep = string.from("{\"asset\":{\"version\":\"2.0\"},\"extras\":")
     for _ in 0u64 .. 60000 {
         string.push(mut deep, "[")
     }
-    let Error(_) = decode(string.as_bytes(deep), [], ROOMY) else {
+    let Error(_) = decode(decoder(ROOMY), string.as_bytes(deep), []) else {
         fail("accepted unclosed arrays")
     }
 }
 
 // Whatever a damaged file still decodes to must be safe to use without further checks.
 fn exercise(data: Bytes, resources: List[Resource]) -> bool {
-    let Ok(d) = decode(data, resources, ROOMY) else {
+    let Ok(d) = decode(decoder(ROOMY), data, resources) else {
         return false
     }
     for m in d.meshes {
@@ -623,14 +638,14 @@ fn hex(digest: Inline[u8, 32]) -> String {
 @test
 fn document_hashes_depend_only_on_the_content() -> Result[(), String] {
     let text = option.unwrap(string.view_utf8(bytebuf.as_bytes(TRIANGLE)))
-    let plain = result.unwrap(decode(string.as_bytes(text), bin("Triangle.bin"), ROOMY))
+    let plain = result.unwrap(decode(decoder(ROOMY), string.as_bytes(text), bin("Triangle.bin")))
     let inside = glb(
         edited(text, "\"uri\" : \"Triangle.bin\",", ""),
         bytebuf.as_bytes(TRIANGLE_BIN),
     )
-    let packed = result.unwrap(decode(inside, [], ROOMY))
+    let packed = result.unwrap(decode(decoder(ROOMY), inside, []))
     let moved = edited(text, "\"mesh\" : 0", "\"mesh\" : 0, \"translation\" : [0, 0, 1]")
-    let other = result.unwrap(decode(string.as_bytes(moved), bin("Triangle.bin"), ROOMY))
+    let other = result.unwrap(decode(decoder(ROOMY), string.as_bytes(moved), bin("Triangle.bin")))
     assert(hash(plain) == hash(packed) && hash(plain) != hash(other))
     let got = "\(hex(hash(plain)))\n\(hex(hash(sample(SKIN))))\n\(hex(hash(sample(INTERPOLATION))))"
     let want =

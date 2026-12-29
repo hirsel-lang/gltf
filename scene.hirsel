@@ -37,28 +37,50 @@ fn attribute(
     Ok(Some(i))
 }
 
-fn offsets(
+// The accessors that a primitive reads. All are admitted.
+type PrimitivePlan {
+    topology: Topology,
+    vertices: u64,
+    positions: Option[u32],
+    normals: Option[u32],
+    tangents: Option[u32],
+    texcoords: List[u32],
+    colors: List[u32],
+    influences: List[(u32, u32)],
+    indices: Option[u32],
+    targets: List[TargetPlan],
+}
+
+type TargetPlan: plain {
+    positions: Option[u32],
+    normals: Option[u32],
+    tangents: Option[u32],
+}
+
+fn vectors(
     root: Root,
     buffers: Buffers,
     at: u32,
-    target: Map[String, u32],
+    attributes: Map[String, u32],
     name: String,
+    wanted: String,
     vertices: u64,
     mut budget: Budget,
-) -> Result[List[math3d.Vec3], Error] {
-    match attribute(root, at, target, name, vertices)? {
-        None => Ok(list.new()),
-        Some(i) => floats(root, buffers, i, "VEC3", [], mut budget, vec3s),
+) -> Result[Option[u32], Error] {
+    let found = attribute(root, at, attributes, name, vertices)?
+    if let Some(i) = found {
+        admit(root, buffers, i, wanted, Unit([]), mut budget)?
     }
+    Ok(found)
 }
 
-fn read_primitive(
+fn plan_primitive(
     root: Root,
     buffers: Buffers,
     at: u32,
     p: WirePrimitive,
     mut budget: Budget,
-) -> Result[Primitive, Error] {
+) -> Result[PrimitivePlan, Error] {
     let Some(kind) = topology(p.mode) else {
         return Error(Invalid(Meshes, at, BadType))
     }
@@ -70,56 +92,177 @@ fn read_primitive(
         return Error(Invalid(Meshes, at, BadCount))
     }
     let n = root.accessors[index(Meshes, at, any, list.len(root.accessors))?].count
-    let unsigned: List[Component] = [U8, U16]
-    let positions = offsets(root, buffers, at, p.attributes, "POSITION", n, mut budget)?
-    let normals = offsets(root, buffers, at, p.attributes, "NORMAL", n, mut budget)?
-    let tangents = match attribute(root, at, p.attributes, "TANGENT", n)? {
-        None => list.new(),
-        Some(i) => floats(root, buffers, i, "VEC4", [], mut budget, vec4s)?,
+    let given = view p.attributes
+    let positions = vectors(root, buffers, at, given, "POSITION", "VEC3", n, mut budget)?
+    let normals = vectors(root, buffers, at, given, "NORMAL", "VEC3", n, mut budget)?
+    let tangents = vectors(root, buffers, at, given, "TANGENT", "VEC4", n, mut budget)?
+    let small = Unit([U8, U16])
+    let mut texcoords: List[u32] = list.new()
+    while let Some(i) = attribute(root, at, given, "TEXCOORD_\(list.len(texcoords))", n)? {
+        admit(root, buffers, i, "VEC2", small, mut budget)?
+        list.push(mut texcoords, i)
     }
-    let mut texcoords: List[List[math3d.Vec2]] = list.new()
-    while let Some(i) = attribute(root, at, p.attributes, "TEXCOORD_\(list.len(texcoords))", n)? {
-        list.push(mut texcoords, floats(root, buffers, i, "VEC2", unsigned, mut budget, vec2s)?)
-    }
-    let mut colors: List[List[math3d.Vec4]] = list.new()
-    while let Some(i) = attribute(root, at, p.attributes, "COLOR_\(list.len(colors))", n)? {
-        if root.accessors[int.widen(i)].shape == "VEC3" {
-            let rgb = floats(root, buffers, i, "VEC3", unsigned, mut budget, vec3s)?
-            let mut set: List[math3d.Vec4] = list.with_capacity(n)
-            for c in rgb {
-                list.push(mut set, math3d.vec3.extend(c, 1.0f32))
-            }
-            list.push(mut colors, take set)
+    let mut colors: List[u32] = list.new()
+    while let Some(i) = attribute(root, at, given, "COLOR_\(list.len(colors))", n)? {
+        let wanted = if root.accessors[int.widen(i)].shape == "VEC3" {
+            "VEC3"
         } else {
-            list.push(mut colors, floats(root, buffers, i, "VEC4", unsigned, mut budget, vec4s)?)
+            "VEC4"
         }
+        admit(root, buffers, i, wanted, small, mut budget)?
+        list.push(mut colors, i)
     }
-    let mut influences: List[Influences] = list.new()
+    let mut influences: List[(u32, u32)] = list.new()
     loop {
         let set = list.len(influences)
-        let joints = attribute(root, at, p.attributes, "JOINTS_\(set)", n)?
-        let weights = attribute(root, at, p.attributes, "WEIGHTS_\(set)", n)?
+        let joints = attribute(root, at, given, "JOINTS_\(set)", n)?
+        let weights = attribute(root, at, given, "WEIGHTS_\(set)", n)?
         let (Some(j), Some(w)) = (joints, weights) else {
             if option.is_some(joints) || option.is_some(weights) {
                 return Error(Invalid(Meshes, at, BadReference))
             }
             break
         }
-        let bones = integers(root, buffers, j, "VEC4", unsigned, mut budget, quads)?
-        let weighed = floats(root, buffers, w, "VEC4", unsigned, mut budget, vec4s)?
-        for v in weighed {
+        admit(root, buffers, j, "VEC4", Whole([U8, U16]), mut budget)?
+        admit(root, buffers, w, "VEC4", small, mut budget)?
+        list.push(mut influences, (j, w))
+    }
+    let mut drawn = n
+    if let Some(i) = p.indices {
+        drawn = root.accessors[index(Meshes, at, i, list.len(root.accessors))?].count
+        admit(root, buffers, i, "SCALAR", Whole([U8, U16, U32]), mut budget)?
+    }
+    if !whole(kind, drawn) {
+        return Error(Invalid(Meshes, at, BadCount))
+    }
+    if let Some(m) = p.material {
+        let _ = index(Meshes, at, m, list.len(root.materials))?
+    }
+    let mut targets: List[TargetPlan] = list.new()
+    if let Some(given) = p.targets {
+        for t in given {
+            list.push(
+                mut targets,
+                TargetPlan(
+                    positions: vectors(root, buffers, at, t, "POSITION", "VEC3", n, mut budget)?,
+                    normals: vectors(root, buffers, at, t, "NORMAL", "VEC3", n, mut budget)?,
+                    tangents: vectors(root, buffers, at, t, "TANGENT", "VEC3", n, mut budget)?,
+                ),
+            )
+        }
+    }
+    Ok(PrimitivePlan(
+        topology: kind,
+        vertices: n,
+        positions: positions,
+        normals: normals,
+        tangents: tangents,
+        texcoords: take texcoords,
+        colors: take colors,
+        influences: take influences,
+        indices: p.indices,
+        targets: take targets,
+    ))
+}
+
+fn plan_meshes(
+    root: Root,
+    buffers: Buffers,
+    mut budget: Budget,
+) -> Result[List[List[PrimitivePlan]], Error] {
+    let mut out: List[List[PrimitivePlan]] = list.with_capacity(list.len(root.meshes))
+    let mut at = 0u32
+    for m in root.meshes {
+        if list.is_empty(m.primitives) {
+            return Error(Invalid(Meshes, at, BadCount))
+        }
+        let targets = target_count(m)
+        let mut plans: List[PrimitivePlan] = list.with_capacity(list.len(m.primitives))
+        for p in m.primitives {
+            let plan = plan_primitive(root, buffers, at, p, mut budget)?
+            if list.len(plan.targets) != targets {
+                return Error(Invalid(Meshes, at, BadCount))
+            }
+            list.push(mut plans, take plan)
+        }
+        if let Some(weights) = m.weights {
+            if !list.is_empty(weights) && list.len(weights) != targets {
+                return Error(Invalid(Meshes, at, BadCount))
+            }
+            for w in weights {
+                if !float.is_finite(w) {
+                    return Error(Invalid(Meshes, at, BadValue))
+                }
+            }
+        }
+        list.push(mut out, take plans)
+        at += 1
+    }
+    Ok(take out)
+}
+
+fn target_count(m: WireMesh) -> u64 noalloc {
+    match m.primitives[0].targets {
+        Some(targets) => list.len(targets),
+        None => 0,
+    }
+}
+
+fn vec3_list(root: Root, buffers: Buffers, i: Option[u32]) -> Result[List[math3d.Vec3], Error] {
+    match i {
+        None => Ok(list.new()),
+        Some(a) => floats(root, buffers, a, vec3s),
+    }
+}
+
+fn read_primitive(
+    root: Root,
+    buffers: Buffers,
+    at: u32,
+    plan: PrimitivePlan,
+    material: Option[u32],
+) -> Result[Primitive, Error] {
+    let n = plan.vertices
+    let positions = vec3_list(root, buffers, plan.positions)?
+    let normals = vec3_list(root, buffers, plan.normals)?
+    let tangents = match plan.tangents {
+        None => list.new(),
+        Some(i) => floats(root, buffers, i, vec4s)?,
+    }
+    let mut texcoords: List[List[math3d.Vec2]] = list.new()
+    for i in plan.texcoords {
+        list.push(mut texcoords, floats(root, buffers, i, vec2s)?)
+    }
+    let mut colors: List[List[math3d.Vec4]] = list.new()
+    for i in plan.colors {
+        if root.accessors[int.widen(i)].shape == "VEC3" {
+            let mut set: List[math3d.Vec4] = list.with_capacity(n)
+            for c in floats(root, buffers, i, vec3s)? {
+                list.push(mut set, math3d.vec3.extend(c, 1.0f32))
+            }
+            list.push(mut colors, take set)
+        } else {
+            list.push(mut colors, floats(root, buffers, i, vec4s)?)
+        }
+    }
+    let mut influences: List[Influences] = list.new()
+    for (j, w) in plan.influences {
+        let weights = floats(root, buffers, w, vec4s)?
+        for v in weights {
             if v.x < 0.0f32 || v.y < 0.0f32 || v.z < 0.0f32 || v.w < 0.0f32 {
                 return Error(Invalid(Meshes, at, BadValue))
             }
         }
-        list.push(mut influences, Influences(joints: take bones, weights: take weighed))
+        list.push(
+            mut influences,
+            Influences(joints: convert(root, buffers, j, quads), weights: take weights),
+        )
     }
-    let indices = match p.indices {
+    let indices = match plan.indices {
         None => None,
         Some(i) => {
-            let a = view root.accessors[index(Meshes, at, i, list.len(root.accessors))?]
-            let list_ = integers(root, buffers, i, "SCALAR", [U8, U16, U32], mut budget, scalars)?
-            let restart: u64 = match a.component_type {
+            let list_ = convert(root, buffers, i, scalars)
+            let restart: u64 = match root.accessors[int.widen(i)].component_type {
                 5121 => 0xff,
                 5123 => 0xffff,
                 _ => 0xffffffff,
@@ -132,29 +275,19 @@ fn read_primitive(
             Some(take list_)
         },
     }
-    let drawn = match indices {
-        Some(list_) => list.len(list_),
-        None => n,
-    }
-    if !whole(kind, drawn) {
-        return Error(Invalid(Meshes, at, BadCount))
-    }
-    if let Some(m) = p.material {
-        let _ = index(Meshes, at, m, list.len(root.materials))?
-    }
-    let mut targets: List[Target] = list.new()
-    for t in option.unwrap_or(clone(p.targets), list.new()) {
+    let mut targets: List[Target] = list.with_capacity(list.len(plan.targets))
+    for t in plan.targets {
         list.push(
             mut targets,
             Target(
-                positions: offsets(root, buffers, at, t, "POSITION", n, mut budget)?,
-                normals: offsets(root, buffers, at, t, "NORMAL", n, mut budget)?,
-                tangents: offsets(root, buffers, at, t, "TANGENT", n, mut budget)?,
+                positions: vec3_list(root, buffers, t.positions)?,
+                normals: vec3_list(root, buffers, t.normals)?,
+                tangents: vec3_list(root, buffers, t.tangents)?,
             ),
         )
     }
     Ok(Primitive(
-        topology: kind,
+        topology: plan.topology,
         vertices: int.narrow(n),
         positions: take positions,
         normals: take normals,
@@ -163,50 +296,38 @@ fn read_primitive(
         colors: take colors,
         influences: take influences,
         indices: take indices,
-        material: p.material,
+        material: material,
         targets: take targets,
     ))
 }
 
-fn target_count(p: WirePrimitive) -> u64 noalloc {
-    match p.targets {
-        Some(targets) => list.len(targets),
-        None => 0,
+// The weights of a planned mesh: those given, or one 0 for each target.
+fn mesh_weights(m: WireMesh) -> List[f32] {
+    let mut weights = option.unwrap_or(clone(m.weights), list.new())
+    if list.is_empty(weights) {
+        list.fill(mut weights, target_count(m), 0.0f32)
     }
+    take weights
 }
 
-fn read_meshes(root: Root, buffers: Buffers, mut budget: Budget) -> Result[List[Mesh], Error] {
+fn read_meshes(
+    root: Root,
+    buffers: Buffers,
+    plans: List[List[PrimitivePlan]],
+) -> Result[List[Mesh], Error] {
     let mut out: List[Mesh] = list.with_capacity(list.len(root.meshes))
-    let mut at = 0u32
-    for m in root.meshes {
-        if list.is_empty(m.primitives) {
-            return Error(Invalid(Meshes, at, BadCount))
-        }
-        let targets = target_count(m.primitives[0])
-        let mut primitives: List[Primitive] = list.with_capacity(list.len(m.primitives))
-        for p in m.primitives {
-            if target_count(p) != targets {
-                return Error(Invalid(Meshes, at, BadCount))
-            }
-            list.push(mut primitives, read_primitive(root, buffers, at, p, mut budget)?)
-        }
-        let mut weights = option.unwrap_or(clone(m.weights), list.new())
-        if list.is_empty(weights) {
-            list.fill(mut weights, targets, 0.0f32)
-        }
-        if list.len(weights) != targets {
-            return Error(Invalid(Meshes, at, BadCount))
-        }
-        for w in weights {
-            if !float.is_finite(w) {
-                return Error(Invalid(Meshes, at, BadValue))
-            }
+    for i in 0u64 .. list.len(plans) {
+        let m = view root.meshes[i]
+        let mut primitives: List[Primitive] = list.with_capacity(list.len(plans[i]))
+        for k in 0u64 .. list.len(plans[i]) {
+            let material = m.primitives[k].material
+            let at: u32 = int.narrow(i)
+            list.push(mut primitives, read_primitive(root, buffers, at, plans[i][k], material)?)
         }
         list.push(
             mut out,
-            Mesh(name: clone(m.name), primitives: take primitives, weights: take weights),
+            Mesh(name: clone(m.name), primitives: take primitives, weights: mesh_weights(m)),
         )
-        at += 1
     }
     Ok(take out)
 }
@@ -389,7 +510,8 @@ fn read_skins(root: Root, buffers: Buffers, mut budget: Budget) -> Result[List[S
             None => list.fill(mut inverse_bind, n, math3d.mat4.identity()),
             Some(i) => {
                 let _ = index(Skins, at, i, list.len(root.accessors))?
-                let v = floats(root, buffers, i, "MAT4", [], mut budget, lanes)?
+                admit(root, buffers, i, "MAT4", Unit([]), mut budget)?
+                let v = floats(root, buffers, i, lanes)?
                 if list.len(v) / 16 < n {
                     return Error(Invalid(Skins, at, BadCount))
                 }

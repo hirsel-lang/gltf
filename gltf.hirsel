@@ -282,14 +282,27 @@ const WIRE_NAMES: std.json.Plan[
     [Rename(owner: "WireAccessor", member: "shape", external: "type")],
 )
 
-fn parse(data: Bytes, span: (u64, u64), limits: Limits) -> Result[Root, Error] {
+/// Limits and a prepared JSON format. Preparing one costs more than reading a small file, so keep it
+/// and pass it to every call.
+pub opaque type Decoder: shareable + send {
+    limits: Limits,
+    format: std.json.Format[WireRoot],
+}
+
+pub fn decoder(limits: Limits) -> Decoder {
+    Decoder(
+        limits: limits,
+        format: result.unwrap(std.json.mapped::[WireRoot](IgnoreUnknown, WIRE_NAMES)),
+    )
+}
+
+fn parse(decoder: Decoder, data: Bytes, span: (u64, u64)) -> Result[Root, Error] {
     let Some(text) = string.view_utf8(list.slice(data, span.0, span.1)) else {
         return Error(BadContainer(InvalidUtf8))
     }
-    let format: std.json.Format[WireRoot] = std.json.mapped(IgnoreUnknown, WIRE_NAMES) ?=> BadJson
     let parsed = isolate(
         fn() -> Result[WireRoot, std.json.TypedError] {
-            std.json.from_string(format, text, limits.json_memory)
+            std.json.from_string(decoder.format, text, decoder.limits.json_memory)
         },
     )
     let settled = match take parsed {
@@ -319,12 +332,12 @@ fn parse(data: Bytes, span: (u64, u64), limits: Limits) -> Result[Root, Error] {
     Ok(take root)
 }
 
-fn checked(data: Bytes, limits: Limits) -> Result[(Root, Option[(u64, u64)]), Error] {
-    if list.len(data) > limits.input_bytes {
+fn checked(decoder: Decoder, data: Bytes) -> Result[(Root, Option[(u64, u64)]), Error] {
+    if list.len(data) > decoder.limits.input_bytes {
         return Error(TooLarge(InputBytes))
     }
     let (json, binary) = container(data)?
-    let root = parse(data, json, limits)?
+    let root = parse(decoder, data, json)?
     Ok((take root, binary))
 }
 
@@ -338,8 +351,8 @@ fn note(uri: Option[String], mut seen: Map[String, ()], mut out: List[String]) {
 }
 
 /// The external URIs that `decode` needs, in file order and without repeats.
-pub fn external(data: Bytes, limits: Limits) -> Result[List[String], Error] {
-    let (root, _) = checked(data, limits)?
+pub fn external(decoder: Decoder, data: Bytes) -> Result[List[String], Error] {
+    let (root, _) = checked(decoder, data)?
     let mut seen: Map[String, ()] = map.new()
     let mut out: List[String] = list.new()
     for b in root.buffers {
@@ -353,9 +366,9 @@ pub fn external(data: Bytes, limits: Limits) -> Result[List[String], Error] {
 
 /// Decode a `.gltf` or `.glb` file. `resources` supplies each external URI. Extensions that the
 /// file requires are refused, and optional ones are ignored.
-pub fn decode(data: Bytes, resources: List[Resource], limits: Limits) -> Result[Document, Error] {
-    let (root, binary) = checked(data, limits)?
-    let mut budget = Budget(left: limits.decoded_bytes)
+pub fn decode(decoder: Decoder, data: Bytes, resources: List[Resource]) -> Result[Document, Error] {
+    let (root, binary) = checked(decoder, data)?
+    let mut budget = Budget(left: decoder.limits.decoded_bytes)
     let mut owned: List[Bytes] = list.with_capacity(list.len(root.buffers))
     let mut at = 0u32
     for b in root.buffers {
@@ -368,12 +381,14 @@ pub fn decode(data: Bytes, resources: List[Resource], limits: Limits) -> Result[
     check_accessors(root)?
     let images = read_images(root, buffers, resources, mut budget)?
     let materials = read_materials(root)?
-    let meshes = read_meshes(root, buffers, mut budget)?
     let nodes = read_nodes(root)?
     let (scene, scenes) = read_scenes(root, nodes)?
+    // Every reference and size in the meshes is checked before the first vertex is converted.
+    let plans = plan_meshes(root, buffers, mut budget)?
+    let meshes = read_meshes(root, buffers, plans)?
     let skins = read_skins(root, buffers, mut budget)?
     check_skinning(nodes, meshes, skins)?
-    let animations = read_animations(root, buffers, meshes, nodes, mut budget)?
+    let animations = read_animations(root, buffers, nodes, mut budget)?
     Ok(Document(
         scene: scene,
         scenes: take scenes,
