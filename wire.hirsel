@@ -1,4 +1,4 @@
-type WireRoot: codec {
+type WireRoot: codec + buildable {
     asset: WireAsset,
     extensions_required: Option[List[String]],
     scene: Option[u32],
@@ -67,16 +67,16 @@ fn filled(take w: WireRoot) -> Root {
     )
 }
 
-type WireAsset: codec {
+type WireAsset: codec + buildable {
     version: String,
     min_version: Option[String],
 }
 
-type WireScene: codec {
+type WireScene: codec + buildable {
     nodes: Option[List[u32]],
 }
 
-type WireNode: codec {
+type WireNode: codec + buildable {
     name: Option[String],
     children: Option[List[u32]],
     mesh: Option[u32],
@@ -87,13 +87,13 @@ type WireNode: codec {
     scale: Option[Inline[f32, 3]],
 }
 
-type WireMesh: codec {
+type WireMesh: codec + buildable {
     name: Option[String],
     primitives: List[WirePrimitive],
     weights: Option[List[f32]],
 }
 
-type WirePrimitive: codec {
+type WirePrimitive: codec + buildable {
     attributes: Map[String, u32],
     indices: Option[u32],
     material: Option[u32],
@@ -101,7 +101,7 @@ type WirePrimitive: codec {
     targets: Option[List[Map[String, u32]]],
 }
 
-type WireAccessor: codec {
+type WireAccessor: codec + buildable {
     buffer_view: Option[u32],
     byte_offset: u64 = 0,
     component_type: u32,
@@ -111,71 +111,71 @@ type WireAccessor: codec {
     sparse: Option[WireSparse],
 }
 
-type WireSparse: codec {
+type WireSparse: codec + buildable {
     count: u64,
     indices: WireSparseIndices,
     values: WireSparseValues,
 }
 
-type WireSparseIndices: codec {
+type WireSparseIndices: codec + buildable {
     buffer_view: u32,
     byte_offset: u64 = 0,
     component_type: u32,
 }
 
-type WireSparseValues: codec {
+type WireSparseValues: codec + buildable {
     buffer_view: u32,
     byte_offset: u64 = 0,
 }
 
-type WireView: codec {
+type WireView: codec + buildable {
     buffer: u32,
     byte_offset: u64 = 0,
     byte_length: u64,
     byte_stride: Option[u64],
 }
 
-type WireBuffer: codec {
+type WireBuffer: codec + buildable {
     uri: Option[String],
     byte_length: u64,
 }
 
-type WireSkin: codec {
+type WireSkin: codec + buildable {
     name: Option[String],
     inverse_bind_matrices: Option[u32],
     joints: List[u32],
 }
 
-type WireAnimation: codec {
+type WireAnimation: codec + buildable {
     name: Option[String],
     channels: List[WireChannel],
     samplers: List[WireSampler],
 }
 
-type WireChannel: codec {
+type WireChannel: codec + buildable {
     sampler: u32,
     target: WireChannelTarget,
 }
 
-type WireChannelTarget: codec {
+type WireChannelTarget: codec + buildable {
     node: Option[u32],
     path: String,
 }
 
-type WireSampler: codec {
+type WireSampler: codec + buildable {
     input: u32,
     interpolation: String = "LINEAR",
     output: u32,
 }
 
-type WireTextureInfo: codec {
+type WireTextureInfo: codec + buildable {
     index: u32,
     tex_coord: u32 = 0,
     scale: f32 = 1.0,
     strength: f32 = 1.0,
 }
 
-type WirePbr: codec {
+type WirePbr: codec + buildable {
     base_color_factor: Option[Inline[f32, 4]],
     base_color_texture: Option[WireTextureInfo],
     metallic_factor: f32 = 1.0,
@@ -183,7 +183,7 @@ type WirePbr: codec {
     metallic_roughness_texture: Option[WireTextureInfo],
 }
 
-type WireMaterial: codec {
+type WireMaterial: codec + buildable {
     name: Option[String],
     pbr_metallic_roughness: Option[WirePbr],
     normal_texture: Option[WireTextureInfo],
@@ -195,11 +195,11 @@ type WireMaterial: codec {
     double_sided: bool = false,
 }
 
-type WireTexture: codec {
+type WireTexture: codec + buildable {
     source: Option[u32],
 }
 
-type WireImage: codec {
+type WireImage: codec + buildable {
     name: Option[String],
     uri: Option[String],
     buffer_view: Option[u32],
