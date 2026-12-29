@@ -188,22 +188,22 @@ fn a_skinned_sample_bends_at_its_joint() {
     let d = sample(SKIN)
     let rig = skin_rig(d, 0)
     let walk = result.unwrap(clip(d, 0, rig, 0))
-    let mut pose = math3d.skeleton.pose(rig.skeleton)
+    let mut pose = anim.skeleton.pose(rig.skeleton)
     result.unwrap(anim.sample(walk, 1000000000, anim.Clamp, rig.rest, mut pose))
     let id = math3d.mat4.identity()
     let mut models: List[math3d.Mat4] = list.new()
-    list.fill(mut models, math3d.skeleton.joint_count(rig.skeleton), id)
+    list.fill(mut models, anim.skeleton.joint_count(rig.skeleton), id)
     result
-        .unwrap(math3d.skeleton.local_to_model(
+        .unwrap(anim.skeleton.local_to_model(
         rig.skeleton,
         pose,
         None,
-        math3d.skeleton.all(rig.skeleton),
+        anim.skeleton.all(rig.skeleton),
         mut models,
         0,
     ))
     let mut matrices: List[math3d.Mat4] = [id, id]
-    result.unwrap(math3d.skeleton.skin_matrices(rig.palette, view models, mut matrices, 0))
+    result.unwrap(anim.skeleton.skin_matrices(rig.palette, view models, mut matrices, 0))
     let mesh = view d.meshes[0].primitives[0]
     let mut bent: List[math3d.Vec3] = list.new()
     for v in 0u64 .. 10 {
@@ -223,11 +223,11 @@ fn a_skinned_sample_bends_at_its_joint() {
 fn posed(d: Document, animation: u32, node: u32, time_ns: u64) -> math3d.Transform {
     let rig = node_rig(d)
     let moving = result.unwrap(clip(d, animation, rig, 4))
-    let mut pose = math3d.skeleton.pose(rig.skeleton)
+    let mut pose = anim.skeleton.pose(rig.skeleton)
     result.unwrap(anim.sample(moving, time_ns, anim.Clamp, rig.rest, mut pose))
     for j in 0u64 .. list.len(rig.nodes) {
         if rig.nodes[j] == node {
-            return result.unwrap(math3d.skeleton.joint(pose, j))
+            return result.unwrap(anim.skeleton.joint(pose, j))
         }
     }
     fail("the rig has no such node")

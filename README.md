@@ -18,7 +18,7 @@ let walk = gltf.clip(document, 0, rig, 8)
 
 - `decoder` holds the limits and the prepared JSON format. Make one and use it for every file.
 - `decode` returns a `Document` of plain values. Every array keeps the file's order, so an index in the file is an index here. Accessors are already read: strides, sparse values and normalized integers are resolved, and every index is in range.
-- `skin_rig` turns one skin into a `math3d` skeleton, its rest pose and a skin palette. It includes the nodes above the joints. `node_rig` does the same for every node of the document.
+- `skin_rig` turns one skin into an `anim.skeleton` rig, its rest pose and a skin palette. It includes the nodes above the joints. `node_rig` does the same for every node of the document.
 - `clip` turns an animation into an `anim.Clip` for a rig. glTF keys translation, rotation and scale separately, so a joint gets a key at every time that any of its channels has one. A cubic spline is cut into the number of straight pieces you ask for.
 - Images are returned as PNG or JPEG bytes for `hirsel.ai/image`. The format comes from the signature.
 - `hash` is the SHA-256 of a decoded document. The same content has the same hash on every host, whether it came from a `.gltf` or a `.glb`.

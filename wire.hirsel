@@ -107,7 +107,7 @@ type WireAccessor: codec + buildable {
     component_type: u32,
     normalized: bool = false,
     count: u64,
-    @wire("type") shape: String,
+    shape: String,
     sparse: Option[WireSparse],
 }
 

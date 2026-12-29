@@ -20,11 +20,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/anim",
                 major: 1,
-                root: "sha256:fa3eca9ce81412e182a9859a71bcfc034b037053e09246eff266947d5a74fddd",
+                root: "sha256:98c6a496087994144a2e46caa378cdb193ed81aa7a7d19c992210429fb17af5b",
                 locator: Git(
-                    url: "https://github.com/hirsel-lang/math3d",
-                    rev: "99c909817967fbc9f361e6ec6046b4665c3d7133",
-                    dir: Some("anim"),
+                    url: "https://github.com/hirsel-lang/anim",
+                    rev: "9c10ebc22e2c5fa31438d7882ba73d7f7b877eea",
                 ),
                 authority: [],
             ),
@@ -34,10 +33,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/math3d",
                 major: 1,
-                root: "sha256:b89ab64b3215149a4ab73eef2abca713811651ec2dfa543717dbcf1bcc03444b",
+                root: "sha256:06d942a37e7bd3895966fb983f8897b78e85ed382dda345f6844524d0d75a2f3",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/math3d",
-                    rev: "99c909817967fbc9f361e6ec6046b4665c3d7133",
+                    rev: "20a4fe58317bad7bcf5570e1dd46022b93987639",
                 ),
                 authority: [],
             ),

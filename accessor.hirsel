@@ -414,10 +414,9 @@ fn vec3s(e: Elements) -> Option[List[math3d.Vec3]] {
             }
             let mut seen = simd.extract(wide, 0) | simd.extract(wide, 1) | simd.extract(wide, 2)
             for _ in quick .. e.count {
-                let element = list.slice(e.data, at, at + 12)
-                let x = float_at(element, 0, mut seen)
-                let y = float_at(element, 4, mut seen)
-                let z = float_at(element, 8, mut seen)
+                let x = float_at(e.data, at, mut seen)
+                let y = float_at(e.data, at + 4, mut seen)
+                let z = float_at(e.data, at + 8, mut seen)
                 at += e.stride
                 list.push(mut out, math3d.Vec3(x: x, y: y, z: z))
             }

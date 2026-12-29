@@ -275,6 +275,13 @@ fn container(data: Bytes) -> Result[((u64, u64), Option[(u64, u64)]), Error] {
     }
 }
 
+const WIRE_NAMES: std.json.Plan[
+    WireRoot,
+] = std.json.checked::[WireRoot](
+    CamelCase,
+    [Rename(owner: "WireAccessor", member: "shape", external: "type")],
+)
+
 /// Limits and a prepared JSON format. Preparing one costs more than reading a small file, so keep it
 /// and pass it to every call.
 pub opaque type Decoder: shareable + send {
@@ -285,7 +292,7 @@ pub opaque type Decoder: shareable + send {
 pub fn decoder(limits: Limits) -> Decoder {
     Decoder(
         limits: limits,
-        format: result.unwrap(std.json.interop_with::[WireRoot](IgnoreUnknown, CamelCase)),
+        format: result.unwrap(std.json.mapped::[WireRoot](IgnoreUnknown, WIRE_NAMES)),
     )
 }
 

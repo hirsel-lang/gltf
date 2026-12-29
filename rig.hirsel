@@ -96,12 +96,12 @@ fn read_animations(
 
 /// A joint hierarchy taken from a document. `nodes[j]` is the node of joint `j`, and parents come
 /// first. `palette` is in the skin's joint order, which vertex joint indices use, so pass the model
-/// matrices of a pose and `palette` to `math3d.skeleton.skin_matrices`.
+/// matrices of a pose and `palette` to `anim.skeleton.skin_matrices`.
 pub type Rig {
-    skeleton: math3d.skeleton.Skeleton,
-    rest: math3d.skeleton.Pose,
+    skeleton: anim.skeleton.Skeleton,
+    rest: anim.skeleton.Pose,
     nodes: List[u32],
-    palette: math3d.skeleton.SkinPalette,
+    palette: anim.skeleton.SkinPalette,
 }
 
 fn build_rig(document: Document, wanted: List[bool], skin: Option[u32]) -> Rig {
@@ -127,7 +127,7 @@ fn build_rig(document: Document, wanted: List[bool], skin: Option[u32]) -> Rig {
         }
     }
     let mut joint_of: List[u32] = list.with_capacity(count)
-    list.fill(mut joint_of, count, math3d.skeleton.NO_PARENT)
+    list.fill(mut joint_of, count, anim.skeleton.NO_PARENT)
     let mut nodes: List[u32] = list.new()
     let mut parents: List[u32] = list.new()
     while let Some(at) = list.pop(mut stack) {
@@ -137,7 +137,7 @@ fn build_rig(document: Document, wanted: List[bool], skin: Option[u32]) -> Rig {
         list.push(
             mut parents,
             match document.nodes[n].parent {
-                None => math3d.skeleton.NO_PARENT,
+                None => anim.skeleton.NO_PARENT,
                 Some(p) => joint_of[int.widen(p)],
             },
         )
@@ -148,11 +148,11 @@ fn build_rig(document: Document, wanted: List[bool], skin: Option[u32]) -> Rig {
             list.push(mut stack, child)
         }
     }
-    let skeleton = result.unwrap(math3d.skeleton.build(parents))
-    let mut rest = math3d.skeleton.pose(skeleton)
+    let skeleton = result.unwrap(anim.skeleton.build(parents))
+    let mut rest = anim.skeleton.pose(skeleton)
     for j in 0u64 .. list.len(nodes) {
         let t = document.nodes[int.widen(nodes[j])].transform
-        result.unwrap(math3d.skeleton.set_joint(mut rest, j, t.translation, t.rotation, t.scale))
+        result.unwrap(anim.skeleton.set_joint(mut rest, j, t.translation, t.rotation, t.scale))
     }
     let mut palette: List[u32] = list.new()
     let mut inverse_bind: List[math3d.Mat4] = list.new()
@@ -164,7 +164,7 @@ fn build_rig(document: Document, wanted: List[bool], skin: Option[u32]) -> Rig {
         inverse_bind = clone(k.inverse_bind)
     }
     let packed = result
-        .unwrap(math3d.skeleton.skin_palette(skeleton, take palette, take inverse_bind))
+        .unwrap(anim.skeleton.skin_palette(skeleton, take palette, take inverse_bind))
     Rig(skeleton: take skeleton, rest: take rest, nodes: take nodes, palette: take packed)
 }
 
