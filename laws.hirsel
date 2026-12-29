@@ -657,3 +657,64 @@ fn document_hashes_depend_only_on_the_content() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+fn adversarial_cycles_and_sparse_bounds_are_refused() {
+    let mut cycle = edited(SCENE, "\"name\":\"c\"", "\"children\":[0]")
+    assert(result.is_err(read(cycle)))
+
+    let points = "\"bufferView\":1,\"componentType\":5126,\"count\":3"
+    let sparse = edited(
+        SCENE,
+        points,
+        "\"bufferView\":1,\"componentType\":5126,\"count\":3,\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":1,\"componentType\":5121},\"values\":{\"bufferView\":1,\"byteOffset\":28}}",
+    )
+    assert(result.is_err(read(sparse)))
+}
+
+@test
+fn adversarial_nan_and_infinity_payloads_are_refused() {
+    let mut nan = bin("Triangle.bin")
+    nan[0].data[8] = 0x00
+    nan[0].data[9] = 0x00
+    nan[0].data[10] = 0xc0
+    nan[0].data[11] = 0x7f
+    assert(result.is_err(decode(decoder(ROOMY), bytebuf.as_bytes(TRIANGLE), nan)))
+
+    let mut infinity = bin("Triangle.bin")
+    infinity[0].data[8] = 0x00
+    infinity[0].data[9] = 0x00
+    infinity[0].data[10] = 0x80
+    infinity[0].data[11] = 0x7f
+    assert(result.is_err(decode(decoder(ROOMY), bytebuf.as_bytes(TRIANGLE), infinity)))
+}
+
+@test
+fn adversarial_hostile_sizes_stop_before_allocation() {
+    let points = "\"bufferView\":1,\"componentType\":5126,\"count\":3"
+    let huge = edited(SCENE, points, "\"bufferView\":1,\"componentType\":5126,\"count\":4294967295")
+    assert(result.is_err(read(huge)))
+
+    let limit = sized(list.len(bytebuf.as_bytes(TRIANGLE)), 4194304, 8)
+    let Error(
+        TooLarge(DecodedBytes),
+    ) = decode(decoder(limit), bytebuf.as_bytes(TRIANGLE), bin("Triangle.bin")) else {
+        fail("small decode budget was ignored")
+    }
+}
+
+@test
+fn fixed_fuzz_seeds_are_refused_or_safe() {
+    let seeds: List[
+        Bytes,
+    ] = [
+        b"",
+        b"{}",
+        b"{\"asset\":{}}",
+        b"glTF\x02\0\0\0\x0c\0\0\0",
+        b"\xff\x00\x80\x7f\x01\x02\x03",
+    ]
+    for seed in seeds {
+        assert(!exercise(seed, []))
+    }
+}

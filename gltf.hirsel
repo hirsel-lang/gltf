@@ -275,12 +275,7 @@ fn container(data: Bytes) -> Result[((u64, u64), Option[(u64, u64)]), Error] {
     }
 }
 
-const WIRE_NAMES: std.json.Plan[
-    WireRoot,
-] = std.json.checked::[WireRoot](
-    CamelCase,
-    [Rename(owner: "WireAccessor", member: "shape", external: "type")],
-)
+/// The decoder keeps an external JSON format prepared once per limits value.
 
 /// Limits and a prepared JSON format. Preparing one costs more than reading a small file, so keep it
 /// and pass it to every call.
@@ -290,10 +285,7 @@ pub opaque type Decoder: shareable + send {
 }
 
 pub fn decoder(limits: Limits) -> Decoder {
-    Decoder(
-        limits: limits,
-        format: result.unwrap(std.json.mapped::[WireRoot](IgnoreUnknown, WIRE_NAMES)),
-    )
+    Decoder(limits: limits, format: result.unwrap(std.json.interop_with(IgnoreUnknown, CamelCase)))
 }
 
 fn parse(decoder: Decoder, data: Bytes, span: (u64, u64)) -> Result[Root, Error] {

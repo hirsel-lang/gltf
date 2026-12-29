@@ -104,7 +104,7 @@ fn plan_primitive(
     }
     let mut colors: List[u32] = list.new()
     while let Some(i) = attribute(root, at, given, "COLOR_\(list.len(colors))", n)? {
-        let wanted = if root.accessors[int.widen(i)].shape == "VEC3" {
+        let wanted = if root.accessors[int.widen(i)].type == "VEC3" {
             "VEC3"
         } else {
             "VEC4"
@@ -235,7 +235,7 @@ fn read_primitive(
     }
     let mut colors: List[List[math3d.Vec4]] = list.new()
     for i in plan.colors {
-        if root.accessors[int.widen(i)].shape == "VEC3" {
+        if root.accessors[int.widen(i)].type == "VEC3" {
             let mut set: List[math3d.Vec4] = list.with_capacity(n)
             for c in floats(root, buffers, i, vec3s)? {
                 list.push(mut set, math3d.vec3.extend(c, 1.0f32))

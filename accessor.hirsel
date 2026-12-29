@@ -90,7 +90,7 @@ fn check_span(
 fn check_accessors(root: Root) -> Result[(), Error] {
     let mut at = 0u32
     for a in root.accessors {
-        let (Some(c), Some((columns, rows))) = (component(a.component_type), shape(a.shape)) else {
+        let (Some(c), Some((columns, rows))) = (component(a.component_type), shape(a.type)) else {
             return Error(Invalid(Accessors, at, BadType))
         }
         if a.normalized && (c == U32 || c == F32) {
@@ -243,7 +243,7 @@ scoped type Elements {
 fn convert[T](root: Root, buffers: Buffers, at: u32, make: scoped fn(Elements) -> T) -> T {
     let a = view root.accessors[int.widen(at)]
     let c = option.unwrap(component(a.component_type))
-    let (columns, rows) = option.unwrap(shape(a.shape))
+    let (columns, rows) = option.unwrap(shape(a.type))
     let width = columns * rows
     let size = element_size(columns, rows, c)
     if let (Some(v), false) = (a.buffer_view, option.is_some(a.sparse)) {
@@ -587,10 +587,10 @@ fn admit(
         Unit(integers) => c == F32 || (a.normalized && list.contains(integers, c)),
         Whole(integers) => !a.normalized && list.contains(integers, c),
     }
-    if a.shape != wanted || !allowed {
+    if a.type != wanted || !allowed {
         return Error(Invalid(Accessors, at, BadType))
     }
-    let (columns, rows) = option.unwrap(shape(a.shape))
+    let (columns, rows) = option.unwrap(shape(a.type))
     spend(mut budget, a.count * columns * rows * 4)?
     check_sparse(root, buffers, at)
 }
