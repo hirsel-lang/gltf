@@ -344,12 +344,12 @@ fn roomy(e: Elements) -> u64 noalloc {
     order.min(e.count, (n - e.start - 16) / e.stride + 1)
 }
 
-// `float_at` for four lanes, still as bits.
-fn floats_at(data: Bytes, at: u64, mut seen: Simd[u32, 4]) -> Simd[u32, 4] noalloc {
+// `float_at` for four lanes.
+fn floats_at(data: Bytes, at: u64, mut seen: Simd[u32, 4]) -> Simd[f32, 4] noalloc {
     let raw: Simd[u8, 16] = list.lanes(data, at)
     let bits: Simd[u32, 4] = simd.cast(raw)
     seen = seen | simd.wrapping_add(bits & simd.splat(0x7fffffff), simd.splat(0x00800000))
-    bits
+    simd.from_bits(bits)
 }
 
 fn vec2s(e: Elements) -> Option[List[math3d.Vec2]] {
@@ -406,18 +406,17 @@ fn vec3s(e: Elements) -> Option[List[math3d.Vec3]] {
                 list.push(
                     mut out,
                     math3d.Vec3(
-                        x: float.from_bits32(simd.extract(v, 0)),
-                        y: float.from_bits32(simd.extract(v, 1)),
-                        z: float.from_bits32(simd.extract(v, 2)),
+                        x: simd.extract(v, 0),
+                        y: simd.extract(v, 1),
+                        z: simd.extract(v, 2),
                     ),
                 )
             }
             let mut seen = simd.extract(wide, 0) | simd.extract(wide, 1) | simd.extract(wide, 2)
             for _ in quick .. e.count {
-                let element = list.slice(e.data, at, at + 12)
-                let x = float_at(element, 0, mut seen)
-                let y = float_at(element, 4, mut seen)
-                let z = float_at(element, 8, mut seen)
+                let x = float_at(e.data, at, mut seen)
+                let y = float_at(e.data, at + 4, mut seen)
+                let z = float_at(e.data, at + 8, mut seen)
                 at += e.stride
                 list.push(mut out, math3d.Vec3(x: x, y: y, z: z))
             }
@@ -509,10 +508,10 @@ fn vec4s(e: Elements) -> Option[List[math3d.Vec4]] {
                 list.push(
                     mut out,
                     math3d.Vec4(
-                        x: float.from_bits32(simd.extract(v, 0)),
-                        y: float.from_bits32(simd.extract(v, 1)),
-                        z: float.from_bits32(simd.extract(v, 2)),
-                        w: float.from_bits32(simd.extract(v, 3)),
+                        x: simd.extract(v, 0),
+                        y: simd.extract(v, 1),
+                        z: simd.extract(v, 2),
+                        w: simd.extract(v, 3),
                     ),
                 )
             }
