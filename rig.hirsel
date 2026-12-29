@@ -15,7 +15,7 @@ fn nanoseconds(at: u32, seconds: List[f32]) -> Result[List[u64], Error] {
 
 fn read_animations(
     root: Root,
-    buffers: List[Bytes],
+    buffers: Buffers,
     meshes: List[Mesh],
     nodes: List[Node],
     mut budget: Budget,
@@ -58,17 +58,14 @@ fn read_animations(
                 "CUBICSPLINE" => CubicSpline,
                 _ => return Error(Invalid(Animations, at, BadType)),
             }
-            let input = floats(root, buffers, s.input, "SCALAR", [], mut budget)?
-            let times = nanoseconds(at, input.values)?
+            let input = floats(root, buffers, s.input, "SCALAR", [], mut budget, lanes)?
+            let times = nanoseconds(at, input)?
             let small: List[Component] = if path == Rotation || path == Weights {
                 [I8, U8, I16, U16]
             } else {
                 []
             }
-            let Table(
-                values: take values,
-                ..,
-            ) = floats(root, buffers, s.output, shape_, small, mut budget)?
+            let values = floats(root, buffers, s.output, shape_, small, mut budget, lanes)?
             let frames = if interpolation == CubicSpline {
                 3u64
             } else {

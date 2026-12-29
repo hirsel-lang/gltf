@@ -39,7 +39,7 @@ fn attribute(
 
 fn offsets(
     root: Root,
-    buffers: List[Bytes],
+    buffers: Buffers,
     at: u32,
     target: Map[String, u32],
     name: String,
@@ -48,13 +48,13 @@ fn offsets(
 ) -> Result[List[math3d.Vec3], Error] {
     match attribute(root, at, target, name, vertices)? {
         None => Ok(list.new()),
-        Some(i) => Ok(vec3s(floats(root, buffers, i, "VEC3", [], mut budget)?)),
+        Some(i) => floats(root, buffers, i, "VEC3", [], mut budget, vec3s),
     }
 }
 
 fn read_primitive(
     root: Root,
-    buffers: List[Bytes],
+    buffers: Buffers,
     at: u32,
     p: WirePrimitive,
     mut budget: Budget,
@@ -75,23 +75,23 @@ fn read_primitive(
     let normals = offsets(root, buffers, at, p.attributes, "NORMAL", n, mut budget)?
     let tangents = match attribute(root, at, p.attributes, "TANGENT", n)? {
         None => list.new(),
-        Some(i) => vec4s(floats(root, buffers, i, "VEC4", [], mut budget)?),
+        Some(i) => floats(root, buffers, i, "VEC4", [], mut budget, vec4s)?,
     }
     let mut texcoords: List[List[math3d.Vec2]] = list.new()
     while let Some(i) = attribute(root, at, p.attributes, "TEXCOORD_\(list.len(texcoords))", n)? {
-        list.push(mut texcoords, vec2s(floats(root, buffers, i, "VEC2", unsigned, mut budget)?))
+        list.push(mut texcoords, floats(root, buffers, i, "VEC2", unsigned, mut budget, vec2s)?)
     }
     let mut colors: List[List[math3d.Vec4]] = list.new()
     while let Some(i) = attribute(root, at, p.attributes, "COLOR_\(list.len(colors))", n)? {
         if root.accessors[int.widen(i)].shape == "VEC3" {
-            let rgb = floats(root, buffers, i, "VEC3", unsigned, mut budget)?
+            let rgb = floats(root, buffers, i, "VEC3", unsigned, mut budget, vec3s)?
             let mut set: List[math3d.Vec4] = list.with_capacity(n)
-            for c in vec3s(rgb) {
+            for c in rgb {
                 list.push(mut set, math3d.vec3.extend(c, 1.0f32))
             }
             list.push(mut colors, take set)
         } else {
-            list.push(mut colors, vec4s(floats(root, buffers, i, "VEC4", unsigned, mut budget)?))
+            list.push(mut colors, floats(root, buffers, i, "VEC4", unsigned, mut budget, vec4s)?)
         }
     }
     let mut influences: List[Influences] = list.new()
@@ -105,33 +105,20 @@ fn read_primitive(
             }
             break
         }
-        let flat = integers(root, buffers, j, "VEC4", unsigned, mut budget)?
-        let mut lanes: List[Inline[u16, 4]] = list.with_capacity(n)
-        for i in 0u64 .. n {
-            let k = i * 4
-            list.push(
-                mut lanes,
-                [
-                    int.narrow(flat[k]),
-                    int.narrow(flat[k + 1]),
-                    int.narrow(flat[k + 2]),
-                    int.narrow(flat[k + 3]),
-                ],
-            )
-        }
-        let table = floats(root, buffers, w, "VEC4", unsigned, mut budget)?
-        for x in table.values {
-            if x < 0.0f32 {
+        let bones = integers(root, buffers, j, "VEC4", unsigned, mut budget, quads)?
+        let weighed = floats(root, buffers, w, "VEC4", unsigned, mut budget, vec4s)?
+        for v in weighed {
+            if v.x < 0.0f32 || v.y < 0.0f32 || v.z < 0.0f32 || v.w < 0.0f32 {
                 return Error(Invalid(Meshes, at, BadValue))
             }
         }
-        list.push(mut influences, Influences(joints: take lanes, weights: vec4s(table)))
+        list.push(mut influences, Influences(joints: take bones, weights: take weighed))
     }
     let indices = match p.indices {
         None => None,
         Some(i) => {
             let a = view root.accessors[index(Meshes, at, i, list.len(root.accessors))?]
-            let list_ = integers(root, buffers, i, "SCALAR", [U8, U16, U32], mut budget)?
+            let list_ = integers(root, buffers, i, "SCALAR", [U8, U16, U32], mut budget, scalars)?
             let restart: u64 = match a.component_type {
                 5121 => 0xff,
                 5123 => 0xffff,
@@ -188,7 +175,7 @@ fn target_count(p: WirePrimitive) -> u64 noalloc {
     }
 }
 
-fn read_meshes(root: Root, buffers: List[Bytes], mut budget: Budget) -> Result[List[Mesh], Error] {
+fn read_meshes(root: Root, buffers: Buffers, mut budget: Budget) -> Result[List[Mesh], Error] {
     let mut out: List[Mesh] = list.with_capacity(list.len(root.meshes))
     let mut at = 0u32
     for m in root.meshes {
@@ -381,7 +368,7 @@ fn read_scenes(root: Root, nodes: List[Node]) -> Result[(Option[u32], List[List[
     Ok((root.scene, take out))
 }
 
-fn read_skins(root: Root, buffers: List[Bytes], mut budget: Budget) -> Result[List[Skin], Error] {
+fn read_skins(root: Root, buffers: Buffers, mut budget: Budget) -> Result[List[Skin], Error] {
     let mut out: List[Skin] = list.with_capacity(list.len(root.skins))
     let mut at = 0u32
     for s in root.skins {
@@ -402,23 +389,22 @@ fn read_skins(root: Root, buffers: List[Bytes], mut budget: Budget) -> Result[Li
             None => list.fill(mut inverse_bind, n, math3d.mat4.identity()),
             Some(i) => {
                 let _ = index(Skins, at, i, list.len(root.accessors))?
-                let t = floats(root, buffers, i, "MAT4", [], mut budget)?
-                if t.count < n {
+                let v = floats(root, buffers, i, "MAT4", [], mut budget, lanes)?
+                if list.len(v) / 16 < n {
                     return Error(Invalid(Skins, at, BadCount))
                 }
                 for k in 0u64 .. n {
                     let m = k * 16
-                    let v = view t.values
                     if !affine(v[m + 3], v[m + 7], v[m + 11], v[m + 15]) {
                         return Error(Invalid(Skins, at, BadTransform))
                     }
                     list.push(
                         mut inverse_bind,
                         math3d.mat4.from_cols(
-                            vec4_at(t.values, m),
-                            vec4_at(t.values, m + 4),
-                            vec4_at(t.values, m + 8),
-                            vec4_at(t.values, m + 12),
+                            vec4_at(v, m),
+                            vec4_at(v, m + 4),
+                            vec4_at(v, m + 8),
+                            vec4_at(v, m + 12),
                         ),
                     )
                 }

@@ -351,12 +351,14 @@ pub fn external(data: Bytes, limits: Limits) -> Result[List[String], Error] {
 pub fn decode(data: Bytes, resources: List[Resource], limits: Limits) -> Result[Document, Error] {
     let (root, binary) = checked(data, limits)?
     let mut budget = Budget(left: limits.decoded_bytes)
-    let mut buffers: List[Bytes] = list.with_capacity(list.len(root.buffers))
+    let mut owned: List[Bytes] = list.with_capacity(list.len(root.buffers))
     let mut at = 0u32
     for b in root.buffers {
-        list.push(mut buffers, buffer(b, at, data, binary, resources, mut budget)?)
+        list.push(mut owned, buffer(b, at, binary, resources, mut budget)?)
         at += 1
     }
+    let (start, end) = option.unwrap_or(binary, (0, 0))
+    let buffers = Buffers(owned: view owned, chunk: list.slice(data, start, end))
     check_views(root)?
     check_accessors(root)?
     let images = read_images(root, buffers, resources, mut budget)?
@@ -402,10 +404,10 @@ fn supplied(uri: String, resources: List[Resource], mut budget: Budget) -> Resul
     Error(MissingResource(string.from(uri)))
 }
 
+// An empty result stands for the binary chunk, which stays in the input.
 fn buffer(
     b: WireBuffer,
     at: u32,
-    data: Bytes,
     binary: Option[(u64, u64)],
     resources: List[Resource],
     mut budget: Budget,
@@ -426,7 +428,10 @@ fn buffer(
                 return Error(Invalid(Buffers, at, BadReference))
             }
             spend(mut budget, end - start)?
-            clone(list.slice(data, start, end))
+            if b.byte_length == 0 || b.byte_length > end - start {
+                return Error(Invalid(Buffers, at, BadRange))
+            }
+            return Ok(list.new())
         },
     }
     if b.byte_length == 0 || b.byte_length > list.len(out) {
@@ -438,7 +443,7 @@ fn buffer(
 
 fn read_images(
     root: Root,
-    buffers: List[Bytes],
+    buffers: Buffers,
     resources: List[Resource],
     mut budget: Budget,
 ) -> Result[List[Image], Error] {
@@ -455,10 +460,8 @@ fn read_images(
             },
             (None, Some(v)) => {
                 let view_at = index(Images, at, v, list.len(root.buffer_views))?
-                let v = view root.buffer_views[view_at]
-                spend(mut budget, v.byte_length)?
-                let source = view buffers[int.widen(v.buffer)]
-                clone(list.slice(source, v.byte_offset, v.byte_offset + v.byte_length))
+                spend(mut budget, root.buffer_views[view_at].byte_length)?
+                clone(source(root, buffers, v))
             },
             _ => return Error(Invalid(Images, at, BadReference)),
         }
