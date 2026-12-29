@@ -169,8 +169,8 @@ fn source(root: Root, buffers: Buffers, v: u32) -> View[Bytes] in buffers noallo
     list.slice(buffers.owned[int.widen(w.buffer)], w.byte_offset, end)
 }
 
-// The element bytes without gaps, after sparse substitution. check_accessors has run.
-fn gather(root: Root, buffers: Buffers, at: u32, size: u64) -> Result[Bytes, Error] {
+// The element bytes without gaps, after sparse substitution. check_sparse has run.
+fn gather(root: Root, buffers: Buffers, at: u32, size: u64) -> Bytes {
     let a = view root.accessors[int.widen(at)]
     let mut out: Bytes = list.with_capacity(a.count * size)
     match a.buffer_view {
@@ -195,23 +195,39 @@ fn gather(root: Root, buffers: Buffers, at: u32, size: u64) -> Result[Bytes, Err
         let unit = component_size(option.unwrap(component(s.indices.component_type)))
         let indices = source(root, buffers, s.indices.buffer_view)
         let values = source(root, buffers, s.values.buffer_view)
-        let mut least = 0u64
         for i in 0u64 .. s.count {
-            let p = s.indices.byte_offset + i * unit
-            let target: u64 = match unit {
-                1 => int.widen(indices[p]),
-                2 => int.widen(list.word_le::[u16](indices, p)),
-                _ => int.widen(list.word_le::[u32](indices, p)),
-            }
-            if target < least || target >= a.count {
-                return Error(Invalid(Accessors, at, BadIndex))
-            }
-            least = target + 1
+            let target = sparse_index(indices, s.indices.byte_offset + i * unit, unit)
             let from = s.values.byte_offset + i * size
             list.copy_from_slice(mut out, target * size, list.slice(values, from, from + size))
         }
     }
-    Ok(take out)
+    take out
+}
+
+fn sparse_index(indices: Bytes, at: u64, unit: u64) -> u64 noalloc {
+    match unit {
+        1 => int.widen(indices[at]),
+        2 => int.widen(list.word_le::[u16](indices, at)),
+        _ => int.widen(list.word_le::[u32](indices, at)),
+    }
+}
+
+// Sparse indices increase and stay below the count. check_accessors has run.
+fn check_sparse(root: Root, buffers: Buffers, at: u32) -> Result[(), Error] {
+    let a = view root.accessors[int.widen(at)]
+    if let Some(s) = a.sparse {
+        let unit = component_size(option.unwrap(component(s.indices.component_type)))
+        let indices = source(root, buffers, s.indices.buffer_view)
+        let mut least = 0u64
+        for i in 0u64 .. s.count {
+            let target = sparse_index(indices, s.indices.byte_offset + i * unit, unit)
+            if target < least || target >= a.count {
+                return Error(Invalid(Accessors, at, BadIndex))
+            }
+            least = target + 1
+        }
+    }
+    Ok(())
 }
 
 // Element `i` of an accessor starts at `start + i * stride` of `data`.
@@ -224,35 +240,31 @@ scoped type Elements {
     component: Component,
 }
 
-fn convert[T](
-    root: Root,
-    buffers: Buffers,
-    at: u32,
-    width: u64,
-    size: u64,
-    make: scoped fn(Elements) -> T,
-) -> Result[T, Error] {
+fn convert[T](root: Root, buffers: Buffers, at: u32, make: scoped fn(Elements) -> T) -> T {
     let a = view root.accessors[int.widen(at)]
     let c = option.unwrap(component(a.component_type))
+    let (columns, rows) = option.unwrap(shape(a.shape))
+    let width = columns * rows
+    let size = element_size(columns, rows, c)
     if let (Some(v), false) = (a.buffer_view, option.is_some(a.sparse)) {
-        return Ok(make(Elements(
+        return make(Elements(
             data: source(root, buffers, v),
             start: a.byte_offset,
             stride: option.unwrap_or(view_stride(root, v), size),
             count: a.count,
             width: width,
             component: c,
-        )))
+        ))
     }
-    let packed = gather(root, buffers, at, size)?
-    Ok(make(Elements(
+    let packed = gather(root, buffers, at, size)
+    make(Elements(
         data: view packed,
         start: 0,
         stride: size,
         count: a.count,
         width: width,
         component: c,
-    )))
+    ))
 }
 
 fn signed8(b: u8) -> i64 noalloc {
@@ -323,6 +335,23 @@ fn rows[T](e: Elements, size: u64, make: scoped fn(Bytes) -> T) -> List[T] {
     take out
 }
 
+// How many elements have 16 bytes of the data after their start.
+fn roomy(e: Elements) -> u64 noalloc {
+    let n = list.len(e.data)
+    if e.start + 16 > n {
+        return 0
+    }
+    order.min(e.count, (n - e.start - 16) / e.stride + 1)
+}
+
+// `float_at` for four lanes.
+fn floats_at(data: Bytes, at: u64, mut seen: Simd[u32, 4]) -> Simd[f32, 4] noalloc {
+    let raw: Simd[u8, 16] = list.lanes(data, at)
+    let bits: Simd[u32, 4] = simd.cast(raw)
+    seen = seen | simd.wrapping_add(bits & simd.splat(0x7fffffff), simd.splat(0x00800000))
+    simd.from_bits(bits)
+}
+
 fn vec2s(e: Elements) -> Option[List[math3d.Vec2]] {
     match e.component {
         F32 => {
@@ -368,9 +397,23 @@ fn vec3s(e: Elements) -> Option[List[math3d.Vec3]] {
     match e.component {
         F32 => {
             let mut out: List[math3d.Vec3] = list.with_capacity(e.count)
-            let mut seen = 0u32
+            let mut wide: Simd[u32, 4] = simd.splat(0)
             let mut at = e.start
-            for _ in 0u64 .. e.count {
+            let quick = roomy(e)
+            for _ in 0u64 .. quick {
+                let v = floats_at(e.data, at, mut wide)
+                at += e.stride
+                list.push(
+                    mut out,
+                    math3d.Vec3(
+                        x: simd.extract(v, 0),
+                        y: simd.extract(v, 1),
+                        z: simd.extract(v, 2),
+                    ),
+                )
+            }
+            let mut seen = simd.extract(wide, 0) | simd.extract(wide, 1) | simd.extract(wide, 2)
+            for _ in quick .. e.count {
                 let element = list.slice(e.data, at, at + 12)
                 let x = float_at(element, 0, mut seen)
                 let y = float_at(element, 4, mut seen)
@@ -410,37 +453,77 @@ fn vec3s(e: Elements) -> Option[List[math3d.Vec3]] {
     }
 }
 
+// Spread the first four bytes or shorts over four 32-bit lanes. 0x80 selects a zero byte.
+const BYTE_LANES: Inline[
+    u8,
+    16,
+] = [0, 0x80, 0x80, 0x80, 1, 0x80, 0x80, 0x80, 2, 0x80, 0x80, 0x80, 3, 0x80, 0x80, 0x80]
+
+const SHORT_LANES: Inline[
+    u8,
+    16,
+] = [0, 1, 0x80, 0x80, 2, 3, 0x80, 0x80, 4, 5, 0x80, 0x80, 6, 7, 0x80, 0x80]
+
+// Four normalized bytes or shorts from each element.
+fn unorm4s(e: Elements, lanes: Inline[u8, 16], most: f32) -> List[math3d.Vec4] {
+    let mut out: List[math3d.Vec4] = list.with_capacity(e.count)
+    let spread: Simd[u8, 16] = simd.from(lanes)
+    let scale: Simd[f32, 4] = simd.splat(most)
+    let short = e.component == U16
+    let mut at = e.start
+    for _ in 0u64 .. e.count {
+        let four: u64 = if short {
+            list.word_le(e.data, at)
+        } else {
+            int.widen(list.word_le::[u32](e.data, at))
+        }
+        let both: Simd[u64, 2] = simd.splat(four)
+        let raw: Simd[u8, 16] = simd.cast(both)
+        let picked: Simd[u8, 16] = simd.swizzle(raw, spread)
+        let whole: Simd[i32, 4] = simd.cast(picked)
+        let value: Simd[f32, 4] = simd.from_int(whole)
+        let v = simd.div(value, scale)
+        at += e.stride
+        list.push(
+            mut out,
+            math3d.Vec4(
+                x: simd.extract(v, 0),
+                y: simd.extract(v, 1),
+                z: simd.extract(v, 2),
+                w: simd.extract(v, 3),
+            ),
+        )
+    }
+    take out
+}
+
 fn vec4s(e: Elements) -> Option[List[math3d.Vec4]] {
     match e.component {
         F32 => {
             let mut out: List[math3d.Vec4] = list.with_capacity(e.count)
-            let mut seen = 0u32
+            let mut wide: Simd[u32, 4] = simd.splat(0)
             let mut at = e.start
             for _ in 0u64 .. e.count {
-                let element = list.slice(e.data, at, at + 16)
-                let x = float_at(element, 0, mut seen)
-                let y = float_at(element, 4, mut seen)
-                let z = float_at(element, 8, mut seen)
-                let w = float_at(element, 12, mut seen)
+                let v = floats_at(e.data, at, mut wide)
                 at += e.stride
-                list.push(mut out, math3d.Vec4(x: x, y: y, z: z, w: w))
+                list.push(
+                    mut out,
+                    math3d.Vec4(
+                        x: simd.extract(v, 0),
+                        y: simd.extract(v, 1),
+                        z: simd.extract(v, 2),
+                        w: simd.extract(v, 3),
+                    ),
+                )
             }
+            let seen = simd.extract(wide, 0)
+                | simd.extract(wide, 1)
+                | simd.extract(wide, 2)
+                | simd.extract(wide, 3)
             finite(take out, seen)
         },
-        U8 => Some(rows(
-            e,
-            4,
-            fn(b: Bytes) -> math3d.Vec4 {
-                math3d.Vec4(x: unorm8(b, 0), y: unorm8(b, 1), z: unorm8(b, 2), w: unorm8(b, 3))
-            },
-        )),
-        U16 => Some(rows(
-            e,
-            8,
-            fn(b: Bytes) -> math3d.Vec4 {
-                math3d.Vec4(x: unorm16(b, 0), y: unorm16(b, 1), z: unorm16(b, 2), w: unorm16(b, 3))
-            },
-        )),
+        U8 => Some(unorm4s(e, BYTE_LANES, 255.0f32)),
+        U16 => Some(unorm4s(e, SHORT_LANES, 65535.0f32)),
         I8
             | I16
             | U32 => Some(rows(
@@ -486,27 +569,41 @@ fn finite[T](take out: List[T], seen: u32) -> Option[List[T]] {
     }
 }
 
-// Reads an accessor of floats, or of normalized integers where `integers` allows them, with one
-// of the functions above.
-fn floats[T](
+// The integers that an accessor may hold. Those of `Unit` are normalized, and floats always do.
+type Use: key = Unit(List[Component]) | Whole(List[Component])
+
+// Checks everything about the use of an accessor except its values, and charges for the result.
+// `convert` may then run on it.
+fn admit(
     root: Root,
     buffers: Buffers,
     at: u32,
     wanted: String,
-    integers: List[Component],
+    use_: Use,
     mut budget: Budget,
-    make: scoped fn(Elements) -> Option[List[T]],
-) -> Result[List[T], Error] {
+) -> Result[(), Error] {
     let a = view root.accessors[int.widen(at)]
     let c = option.unwrap(component(a.component_type))
-    let allowed = c == F32 || (a.normalized && list.contains(integers, c))
+    let allowed = match use_ {
+        Unit(integers) => c == F32 || (a.normalized && list.contains(integers, c)),
+        Whole(integers) => !a.normalized && list.contains(integers, c),
+    }
     if a.shape != wanted || !allowed {
         return Error(Invalid(Accessors, at, BadType))
     }
     let (columns, rows) = option.unwrap(shape(a.shape))
-    let width = columns * rows
-    spend(mut budget, a.count * width * 4)?
-    match convert(root, buffers, at, width, element_size(columns, rows, c), make)? {
+    spend(mut budget, a.count * columns * rows * 4)?
+    check_sparse(root, buffers, at)
+}
+
+// The floats of an admitted accessor, read with one of the functions above.
+fn floats[T](
+    root: Root,
+    buffers: Buffers,
+    at: u32,
+    make: scoped fn(Elements) -> Option[List[T]],
+) -> Result[List[T], Error] {
+    match convert(root, buffers, at, make) {
         Some(take out) => Ok(take out),
         None => Error(Invalid(Accessors, at, BadValue)),
     }
@@ -569,26 +666,6 @@ fn quads(e: Elements) -> List[Inline[u16, 4]] {
         ),
         I8 | I16 | U32 | F32 => fail("only bytes and shorts index joints"),
     }
-}
-
-// Reads an accessor of unsigned integers with `scalars` or `quads`.
-fn integers[T](
-    root: Root,
-    buffers: Buffers,
-    at: u32,
-    wanted: String,
-    allowed: List[Component],
-    mut budget: Budget,
-    make: scoped fn(Elements) -> List[T],
-) -> Result[List[T], Error] {
-    let a = view root.accessors[int.widen(at)]
-    let c = option.unwrap(component(a.component_type))
-    if a.shape != wanted || a.normalized || !list.contains(allowed, c) {
-        return Error(Invalid(Accessors, at, BadType))
-    }
-    let (_, rows) = option.unwrap(shape(a.shape))
-    spend(mut budget, a.count * rows * 4)?
-    convert(root, buffers, at, rows, rows * component_size(c), make)
 }
 
 fn vec4_at(v: List[f32], i: u64) -> math3d.Vec4 noalloc {
