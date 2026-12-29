@@ -275,13 +275,18 @@ fn container(data: Bytes) -> Result[((u64, u64), Option[(u64, u64)]), Error] {
     }
 }
 
+const WIRE_NAMES: std.json.Plan[
+    WireRoot,
+] = std.json.checked::[WireRoot](
+    CamelCase,
+    [Rename(owner: "WireAccessor", member: "shape", external: "type")],
+)
+
 fn parse(data: Bytes, span: (u64, u64), limits: Limits) -> Result[Root, Error] {
     let Some(text) = string.view_utf8(list.slice(data, span.0, span.1)) else {
         return Error(BadContainer(InvalidUtf8))
     }
-    let format: std.json.Format[
-        WireRoot,
-    ] = std.json.interop_with(IgnoreUnknown, CamelCase) ?=> BadJson
+    let format: std.json.Format[WireRoot] = std.json.mapped(IgnoreUnknown, WIRE_NAMES) ?=> BadJson
     let parsed = isolate(
         fn() -> Result[WireRoot, std.json.TypedError] {
             std.json.from_string(format, text, limits.json_memory)
