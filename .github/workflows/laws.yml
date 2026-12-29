@@ -25,7 +25,7 @@ jobs:
         .
       tests: |
         .
-      floors: '{".": 10}'
+      floors: '{".": 14}'
       required: |-
         hirsel.ai/gltf@1/gltf/samples_hold_the_values_in_their_files
         hirsel.ai/gltf@1/gltf/small_integers_are_strided_and_normalized
@@ -37,6 +37,10 @@ jobs:
         hirsel.ai/gltf@1/gltf/oversized_files_are_refused_before_they_are_built
         hirsel.ai/gltf@1/gltf/damaged_files_are_refused_or_safe_to_use
         hirsel.ai/gltf@1/gltf/document_hashes_depend_only_on_the_content
+        hirsel.ai/gltf@1/gltf/adversarial_cycles_and_sparse_bounds_are_refused
+        hirsel.ai/gltf@1/gltf/adversarial_hostile_sizes_stop_before_allocation
+        hirsel.ai/gltf@1/gltf/adversarial_nan_and_infinity_payloads_are_refused
+        hirsel.ai/gltf@1/gltf/fixed_fuzz_seeds_are_refused_or_safe
 
   macos:
     runs-on: macos-26
